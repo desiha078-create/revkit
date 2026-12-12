@@ -38,6 +38,10 @@ things are:
 So the contract is simple: **an agent should be able to run one command and know
 what to do next.** That is what `next_probes` is for.
 
+Longer version, with a real bug from this project as the example:
+[docs/WHY.md](docs/WHY.md) — *Why every binary parser should tell you what it
+failed to parse*.
+
 ---
 
 ## Install
