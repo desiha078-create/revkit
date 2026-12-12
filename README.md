@@ -286,4 +286,13 @@ python revkit.py triage 目标文件
 
 ## License
 
-MIT
+MIT — **commercial use is permitted**, including closed-source integration and
+resale, provided the copyright notice is retained.
+
+No warranty. Analysis results are advisory: revkit reports what it managed to
+parse, and every response declares what it did not parse. Treat it as a starting
+point for investigation, not as a compliance or security certification.
+
+If you ship a bundled disassembler backend (rizin / objdump / ghidra) together
+with revkit, that component keeps its own license. revkit itself only invokes
+whatever is already installed on the machine.
