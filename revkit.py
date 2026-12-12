@@ -309,6 +309,77 @@ def parse_wasm(path):
     return summary, lim, miss, obs
 
 
+# ---------- Android binary XML (AXML) ----------
+def _axml_pool(data, off, hsize):
+    """Decode one RES_STRING_POOL chunk. Returns (strings, is_utf8)."""
+    scount = u32(data, off + 8)
+    flags = u32(data, off + 16)
+    sstart = u32(data, off + 20)
+    utf8 = bool(flags & 0x100)
+    base = off + sstart
+    out = []
+    for i in range(min(scount, 4096)):
+        p = base + u32(data, off + hsize + i * 4)
+        if p >= len(data):
+            break
+        if utf8:
+            n = data[p]
+            p += 1
+            if n & 0x80:
+                n = ((n & 0x7F) << 8) | data[p]
+                p += 1
+            bl = data[p]
+            p += 1
+            if bl & 0x80:
+                bl = ((bl & 0x7F) << 8) | data[p]
+                p += 1
+            out.append(data[p:p + bl].decode("utf-8", "replace"))
+        else:
+            n = u16(data, p)
+            p += 2
+            if n & 0x8000:
+                n = ((n & 0x7FFF) << 16) | u16(data, p)
+                p += 2
+            out.append(data[p:p + n * 2].decode("utf-16-le", "replace"))
+    return out, utf8
+
+
+def _axml_elements(data):
+    """Walk AXML chunks and return (strings, elements[{'name','attrs'}])."""
+    strings, off, elems = [], 8, []
+    while off + 8 <= len(data):
+        ctype, chsize, csize = u16(data, off), u16(data, off + 2), u32(data, off + 4)
+        if csize < 8:
+            break
+        if ctype == 0x0001:
+            strings, _ = _axml_pool(data, off, chsize)
+        elif ctype == 0x0102:                       # RES_XML_START_ELEMENT
+            ext = off + 16
+            if ext + 20 <= len(data):
+                name_i = u32(data, ext + 4)
+                a_start, a_size, a_count = u16(data, ext + 8), u16(data, ext + 10), u16(data, ext + 12)
+                attrs = {}
+                for k in range(min(a_count, 64)):
+                    ao = ext + a_start + k * a_size
+                    if ao + 20 > len(data):
+                        break
+                    an, raw = u32(data, ao + 4), u32(data, ao + 8)
+                    dtype, val = data[ao + 15], u32(data, ao + 16)
+                    aname = strings[an] if an < len(strings) else "attr_%d" % an
+                    if raw != 0xFFFFFFFF and raw < len(strings):
+                        attrs[aname] = strings[raw]
+                    elif dtype == 0x10:
+                        attrs[aname] = val
+                    elif dtype == 0x03 and val < len(strings):
+                        attrs[aname] = strings[val]
+                    else:
+                        attrs[aname] = val
+                ename = strings[name_i] if name_i < len(strings) else "el_%d" % name_i
+                elems.append({"name": ename, "attrs": attrs})
+        off += csize
+    return strings, elems
+
+
 # ---------- APK ----------
 def parse_apk(path):
     """Zip-level APK inventory. Code and manifest attributes are NOT parsed (declared)."""
@@ -319,11 +390,12 @@ def parse_apk(path):
             names = [i.filename for i in infos]
             sizes = {i.filename: i.file_size for i in infos}
             try:
-                mhead = z.read("AndroidManifest.xml")[:8]
+                mraw = z.read("AndroidManifest.xml")
             except Exception:
-                mhead = b""
+                mraw = b""
     except Exception as exc:
         return {}, ["zip read failed: %s" % exc], ["apk_entries"], []
+    mhead = mraw[:8]
     dex = sorted(n for n in names if n.endswith(".dex") and "/" not in n)
     abis = sorted({n.split("/")[1] for n in names
                    if n.startswith("lib/") and n.count("/") >= 2})
@@ -343,6 +415,33 @@ def parse_apk(path):
     obs.append({"kind": "apk.dex", "value": {"count": len(dex), "bytes": summary["dex_bytes"]}})
     for abi in abis:
         obs.append({"kind": "apk.abi", "value": abi})
+    is_axml = mhead[:4] == b"\x03\x00\x08\x00"
+    if is_axml and mraw:
+        _, elems = _axml_elements(mraw)
+        perms, ns_ok = [], False
+        for e in elems:
+            a = e["attrs"]
+            if e["name"] == "manifest":
+                ns_ok = True
+                summary["package"] = a.get("package")
+                summary["version_name"] = a.get("versionName")
+                summary["version_code"] = a.get("versionCode")
+            elif e["name"] == "uses-sdk":
+                summary["min_sdk"] = a.get("minSdkVersion")
+                summary["target_sdk"] = a.get("targetSdkVersion")
+            elif e["name"] == "uses-permission":
+                perm = a.get("name")
+                if perm:
+                    perms.append(perm)
+        summary["permissions"] = perms[:64]
+        summary["permission_count"] = len(perms)
+        summary["axml_elements"] = len(elems)
+        if ns_ok:
+            miss = [x for x in miss if x != "manifest_attributes"]
+        else:
+            lim.append("AXML parsed but no <manifest> element found")
+        obs.append({"kind": "apk.manifest", "value": {
+            "package": summary.get("package"), "permissions": len(perms)}})
     if not summary["has_manifest"]:
         lim.append("AndroidManifest.xml missing: not a normal APK or a split/config pack")
         miss.append("manifest")

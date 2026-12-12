@@ -87,6 +87,55 @@ def make_wasm_truncated(src, dst, keep=27):
     return keep
 
 
+def _axml_pool(strs):
+    """UTF-16 string pool chunk (no styles)."""
+    data, offs = b"", []
+    for s in strs:
+        offs.append(len(data))
+        data += struct.pack("<H", len(s)) + s.encode("utf-16-le") + b"\x00\x00"
+    hsize = 28
+    sstart = hsize + 4 * len(strs)
+    size = sstart + len(data)
+    hdr = struct.pack("<HHIIIIII", 1, hsize, size, len(strs), 0, 0, sstart, 0)
+    return hdr + b"".join(struct.pack("<I", o) for o in offs) + data
+
+
+def _axml_elem(name_i, attrs):
+    """RES_XML_START_ELEMENT with attributes [(name_i, raw_i, dtype, data)]."""
+    n = len(attrs)
+    size = 16 + 20 + 20 * n
+    hdr = struct.pack("<HHIII", 0x102, 16, size, 1, 0xFFFFFFFF)
+    ext = struct.pack("<IIHHHHHH", 0xFFFFFFFF, name_i, 20, 20, n, 0, 0, 0)
+    body = b""
+    for (ni, raw, dt, dv) in attrs:
+        body += struct.pack("<IIIHBBI", 0xFFFFFFFF, ni, raw, 8, 0, dt, dv)
+    return hdr + ext + body
+
+
+def make_apk_axml(path):
+    """APK whose AndroidManifest.xml is a real binary AXML document."""
+    strs = ["manifest", "package", "com.test.app", "versionName", "1.0",
+            "uses-sdk", "minSdkVersion", "targetSdkVersion",
+            "uses-permission", "name", "android.permission.INTERNET"]
+    ix = {s: i for i, s in enumerate(strs)}
+    pkg = ix["com.test.app"]
+    ver = ix["1.0"]
+    body = (_axml_pool(strs)
+            + _axml_elem(ix["manifest"], [(ix["package"], pkg, 0x03, pkg),
+                                          (ix["versionName"], ver, 0x03, ver)])
+            + _axml_elem(ix["uses-sdk"], [(ix["minSdkVersion"], 0xFFFFFFFF, 0x10, 21),
+                                          (ix["targetSdkVersion"], 0xFFFFFFFF, 0x10, 33)])
+            + _axml_elem(ix["uses-permission"],
+                         [(ix["name"], ix["android.permission.INTERNET"], 0x03,
+                           ix["android.permission.INTERNET"])]))
+    axml = struct.pack("<HHI", 3, 8, 8 + len(body)) + body
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("AndroidManifest.xml", axml)
+        z.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 200)
+        z.writestr("META-INF/CERT.RSA", b"\x30\x82" + b"\x00" * 40)
+    return len(axml)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     make_apk(os.path.join(OUT, "sample.apk"))
@@ -95,9 +144,11 @@ def main():
     nw = make_wasm(os.path.join(OUT, "sample.wasm"))
     nk = make_wasm_truncated(os.path.join(OUT, "sample.wasm"),
                              os.path.join(OUT, "sample_wasm_truncated"))
+    na = make_apk_axml(os.path.join(OUT, "sample_axml.apk"))
     print("samples ->", OUT)
     print("files: sample.apk, sample.asar (json=%d), sample_macho, "
-          "sample.wasm (%d), sample_wasm_truncated (%d)" % (n, nw, nk))
+          "sample.wasm (%d), sample_wasm_truncated (%d), sample_axml.apk (axml=%d)"
+          % (n, nw, nk, na))
 
 
 if __name__ == "__main__":

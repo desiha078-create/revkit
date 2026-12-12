@@ -139,6 +139,20 @@ def check_elf():
              s["relocation_count"], s["relocation_types"]))
 
 
+def check_apk_axml():
+    """Binary AXML manifest: package, version, SDK levels and permissions."""
+    env = triage("sample_axml.apk")
+    s = env["summary"]
+    assert s["package"] == "com.test.app", s.get("package")
+    assert s["version_name"] == "1.0", s.get("version_name")
+    assert s["min_sdk"] == 21 and s["target_sdk"] == 33, (s.get("min_sdk"), s.get("target_sdk"))
+    assert s["permissions"] == ["android.permission.INTERNET"], s.get("permissions")
+    assert "manifest_attributes" not in env["coverage"]["missing"], env["coverage"]["missing"]
+    print("apk axml ok: pkg=%s ver=%s sdk=%s-%s perms=%s"
+          % (s["package"], s["version_name"], s["min_sdk"], s["target_sdk"],
+             s["permissions"]))
+
+
 def check_no_parser_stays_honest():
     """A format we do not parse must say so, not return an empty success."""
     path = os.path.join(SAMPLES, "sample.asar")
@@ -151,6 +165,7 @@ def check_no_parser_stays_honest():
 
 def main():
     check_apk()
+    check_apk_axml()
     check_asar()
     check_macho()
     check_wasm()

@@ -160,7 +160,7 @@ never swallowed, never silently empty.
 | PE base relocations: block count + type distribution | done |
 | PE exports name table | not yet |
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
-| APK: entries, dex files, ABIs, v1 signature presence | done |
+| APK: entries, dex files, ABIs, v1 signature presence, **binary AXML manifest (package / version / min-max SDK / permissions)** | done |
 | ASAR (Electron): nested Pickle header, file tree, sizes | done |
 | Mach-O: header, cputype/filetype, LC_SEGMENT_64 names, **dylib dependencies**, **symbols** | done |
 | WASM: version, section list, custom-section names, truncation detection | done |
@@ -199,6 +199,10 @@ field is missing, that is a bug — please open an issue.
   not a per-fixup dump: the useful question is "is this PIE, and what relocation
   shapes does it use", not the address of fixup #4,812.
   **ELF now reports `coverage.missing: []`** — a fully parsed format.
+- **M11** (done) — APK binary AXML: the manifest is decoded (string pool + start
+  elements + typed attributes), yielding package name, versionName/versionCode,
+  minSdk/targetSdk and the permission list. A malformed manifest is reported as
+  `manifest_attributes` still missing rather than as an empty success.
 
 ---
 
