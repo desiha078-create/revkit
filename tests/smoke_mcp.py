@@ -39,7 +39,7 @@ def main():
 
     tools = by_id[2]["result"]["tools"]
     names = sorted(t["name"] for t in tools)
-    assert "revkit_triage" in names and len(tools) == 6, names
+    assert "revkit_triage" in names and "revkit_disasm" in names and len(tools) == 7, names
     for t in tools:
         assert t["inputSchema"]["type"] == "object", t["name"]
     print("tools/list ok: %d tools -> %s" % (len(tools), ", ".join(names)))

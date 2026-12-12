@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import revkit
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "revkit", "version": "0.2.0"}
+SERVER_INFO = {"name": "revkit", "version": "1.0.0"}
 
 _PATH = {"type": "string", "description": "Absolute or relative path to the artifact under analysis."}
 
@@ -82,6 +82,21 @@ def tool_defs():
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "revkit_disasm",
+            "description": "Disassemble a binary through an external backend (rizin, r2, or objdump), whichever is installed. If none is installed the result is coverage.overall='unknown' with an explicit 'disassembly was not attempted' limitation - never a fabricated success. Use revkit_detect first to see which backends exist.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": _PATH,
+                    "backend": {"type": "string", "enum": ["auto", "rizin", "r2", "objdump"], "default": "auto"},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 500, "default": 40},
+                    "start": {"type": "string", "description": "Hex VA (e.g. 0x140001000) or a symbol name understood by rizin."},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -123,6 +138,11 @@ def call_tool(name, args):
                               ["revkit_strings", "revkit_triage"])
         env["coverage"]["missing"] = list(dict.fromkeys(miss))
         return env
+    if name == "revkit_disasm":
+        return revkit.cmd_disasm(_need_path(args),
+                                 backend=str(args.get("backend", "auto")),
+                                 count=int(args.get("count", 40)),
+                                 start=args.get("start"))
     raise ValueError("unknown tool: %s" % name)
 
 

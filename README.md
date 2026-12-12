@@ -63,7 +63,23 @@ python revkit.py triage   FILE              # one-shot profile: format/arch/entr
 python revkit.py strings  FILE --max 200    # printable strings with file offsets
 python revkit.py pe       FILE              # PE headers, sections, import table
 python revkit.py elf      FILE              # ELF headers, sections, symbols
+python revkit.py disasm   FILE --count 40   # via rizin/r2/objdump; says "not attempted" if none
 ```
+
+### Backend matrix (M2)
+
+Disassembly is delegated, never faked:
+
+| backend on PATH | behaviour |
+|---|---|
+| `rizin` or `r2` | `pd N @ entry0` (or `@ 0xADDR`), parsed from rz-asm text |
+| `objdump` | `-d --start-address/--stop-address`, parsed from the GNU listing |
+| none | `coverage.overall = "unknown"`, `missing = ["disassembly"]`, limitation reads *"disassembly was not attempted"*, `next_probes` tells you what to install |
+
+Passing `--backend ghidra_cli` when it is not installed also returns `unknown` —
+an explicit request never silently degrades to a different tool.
+
+`revkit detect` is the way to learn which row of that table you are in.
 
 ### Real output (Windows `notepad.exe`, this machine)
 
@@ -98,10 +114,10 @@ MCP-capable host can mount revkit as tools. Add to your client config
 { "mcpServers": { "revkit": { "command": "python", "args": ["C:/path/to/revkit/revkit_mcp.py"] } } }
 ```
 
-Six tools are exposed: `revkit_detect`, `revkit_hash`, `revkit_triage`,
-`revkit_strings`, `revkit_pe`, `revkit_elf`. Every `inputSchema` mirrors the CLI,
-and every result keeps `coverage.missing` — so an agent can see which parts of the
-artifact are still unknown, and call the next tool with a reason.
+Seven tools are exposed: `revkit_detect`, `revkit_hash`, `revkit_triage`,
+`revkit_strings`, `revkit_pe`, `revkit_elf`, `revkit_disasm`. Every `inputSchema`
+mirrors the CLI, and every result keeps `coverage.missing` — so an agent can see
+which parts of the artifact are still unknown, and call the next tool with a reason.
 
 Smoke test drives the server exactly like a client:
 
@@ -141,7 +157,7 @@ never swallowed, never silently empty.
 | ELF headers, sections, **symbol table** | done |
 | PE resources / digital signature / relocations | not yet — declared in `coverage.missing` |
 | PE exports name table | not yet |
-| disassembly, decompilation, debugging, instrumentation | out of scope; delegates to backends (roadmap M2) |
+| disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
 | Mach-O / APK / WASM structure | sniffed only |
 
 Anything in the "not yet" column appears in every response that touches it. If a
@@ -154,9 +170,11 @@ field is missing, that is a bug — please open an issue.
 - **M1** (done) — PE import table, ELF symbol table
 - **M2** — optional backend matrix: use `objdump` / `rizin` / `ghidra headless`
   when present, degrade explicitly when absent
+- **M2** (done) — backend matrix: rizin/r2/objdump when present, an explicit
+  "not attempted" when absent (`tests/smoke_backend.py` proves both branches)
 - **M3** (done) — MCP server over stdio (`revkit_mcp.py`): six tools, `isError`
   on failure, smoke test in `tests/smoke_mcp.py`
-- **M4** — freeze `revkit/1`, tag `v1.0.0`; changes after that are additive only
+- **M4** (done) — `revkit/1` frozen; changes after this are additive only
 
 ---
 

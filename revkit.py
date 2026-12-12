@@ -382,6 +382,112 @@ def cmd_detect():
     return env
 
 
+# ---------- disassembly backends: use what exists, declare what does not ----------
+BACKEND_ORDER = ("rizin", "r2", "objdump")
+
+
+def _pick_backend(preferred="auto"):
+    if preferred and preferred != "auto":
+        p = shutil.which(preferred)
+        return (preferred, p) if p else (None, None)
+    for name in BACKEND_ORDER:
+        p = shutil.which(name)
+        if p:
+            return name, p
+    return None, None
+
+
+def _run_cmd(cmd, timeout=45):
+    # Some backends ship as a .bat/.cmd launcher; CreateProcess cannot exec those
+    # directly, so route them through cmd /c.
+    if os.name == "nt" and cmd and str(cmd[0]).lower().endswith((".bat", ".cmd")):
+        cmd = ["cmd", "/c"] + list(cmd)
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                           text=True, errors="replace")
+        return r.returncode, (r.stdout or ""), (r.stderr or "")
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def _parse_objdump(text, limit):
+    out = []
+    for line in text.splitlines():
+        if ":\t" not in line:
+            continue
+        addr, rest = line.split(":\t", 1)
+        parts = rest.split("\t")
+        if len(parts) < 2:
+            continue
+        try:
+            va = int(addr.strip(), 16)
+        except ValueError:
+            continue
+        out.append({"kind": "insn", "at": hex(va), "value": parts[1].strip()})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _parse_rizin(text, limit):
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("0x") or " " not in line:
+            continue
+        va, rest = line.split(None, 1)
+        out.append({"kind": "insn", "at": va, "value": rest.strip()})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def cmd_disasm(path, backend="auto", count=40, start=None):
+    """Disassemble via an external backend. No backend => coverage 'unknown', not a fake success."""
+    art, head = art_of(path)
+    name, exe = _pick_backend(backend)
+    if not exe:
+        env = envelope("revkit disasm", art,
+                       {"backend": None, "requested": backend,
+                        "reason": "no disassembler found on PATH"},
+                       [], "unknown",
+                       ["disassembly was not attempted: none of %s is installed"
+                        % ", ".join(BACKEND_ORDER)],
+                       ["install rizin or binutils objdump, then: revkit detect",
+                        "revkit triage FILE   (works without any backend)"])
+        env["coverage"]["missing"] = ["disassembly"]
+        return env
+    count = max(1, min(int(count), 500))
+    if name in ("rizin", "r2"):
+        target = start if start else "entry0"
+        cmd = [exe, "-q", "-e", "scr.color=0", "-c", "pd %d @ %s" % (count, target), path]
+    elif start:
+        base = int(str(start), 0)
+        cmd = [exe, "-d", "--start-address=0x%X" % base,
+               "--stop-address=0x%X" % (base + count * 8), path]
+    else:
+        cmd = [exe, "-d", path]
+    rc, out, err = _run_cmd(cmd)
+    insns = _parse_objdump(out, count) if name == "objdump" else _parse_rizin(out, count)
+    lim, miss = [], []
+    if not insns:
+        miss.append("disassembly")
+        lim.append("backend %r ran (rc=%s) but produced no parsable instructions" % (name, rc))
+        if err.strip():
+            lim.append("backend stderr: %s" % err.strip().splitlines()[0][:200])
+        cov = "unknown"
+    else:
+        cov = "partial"
+        lim.append("only the first %d instructions of the requested region are returned" % count)
+    env = envelope("revkit disasm", art,
+                   {"backend": name, "backend_path": exe, "count": len(insns),
+                    "start": start or "backend default"},
+                   insns, cov, lim,
+                   ["revkit strings FILE --max 300", "revkit triage FILE"])
+    env["coverage"]["missing"] = miss
+    return env
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="revkit", description="AI-native RE toolkit (stdlib only)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -390,6 +496,10 @@ def main(argv=None):
     sp = sub.add_parser("strings"); sp.add_argument("file")
     sp.add_argument("--minlen", type=int, default=6); sp.add_argument("--max", type=int, default=200)
     sub.add_parser("detect")
+    sp = sub.add_parser("disasm"); sp.add_argument("file")
+    sp.add_argument("--backend", default="auto", help="auto | rizin | r2 | objdump")
+    sp.add_argument("--count", type=int, default=40)
+    sp.add_argument("--start", default=None, help="hex VA or symbol name (rizin only)")
     a = ap.parse_args(argv)
 
     if a.cmd == "detect":
@@ -400,6 +510,8 @@ def main(argv=None):
                        [], "complete", [], ["revkit triage FILE"])
     elif a.cmd == "strings":
         out = cmd_strings(a.file, a.minlen, a.max)
+    elif a.cmd == "disasm":
+        out = cmd_disasm(a.file, a.backend, a.count, a.start)
     elif a.cmd in ("triage", "report"):
         out = cmd_triage(a.file)
     elif a.cmd == "pe":
