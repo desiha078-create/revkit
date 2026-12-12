@@ -91,6 +91,25 @@ def check_wasm_truncated():
     print("wasm truncated ok: sections=%d truncated=%s" % (s["sections"], s["truncated"]))
 
 
+def check_pe_resources():
+    """Resource tree + certificate table on a real system binary (Windows only)."""
+    path = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32", "notepad.exe")
+    if not os.path.exists(path):
+        print("pe resources skipped: notepad.exe not found")
+        return
+    env = revkit.cmd_triage(path)
+    s = env["summary"]
+    assert s["resource_leaves"] > 0, s.get("resource_types")
+    assert "manifest" in s["resource_types"], s["resource_types"]
+    assert "icon" in s["resource_types"], s["resource_types"]
+    assert s["signed"] is False, s
+    missing = env["coverage"]["missing"]
+    assert "resources" not in missing and "digital_signature" not in missing, missing
+    assert "resource_payloads" in missing, missing
+    print("pe resources ok: types=%s leaves=%d signed=%s"
+          % (s["resource_types"], s["resource_leaves"], s["signed"]))
+
+
 def check_no_parser_stays_honest():
     """A format we do not parse must say so, not return an empty success."""
     path = os.path.join(SAMPLES, "sample.asar")
@@ -107,6 +126,7 @@ def main():
     check_macho()
     check_wasm()
     check_wasm_truncated()
+    check_pe_resources()
     check_no_parser_stays_honest()
     print("ALL FORMAT TESTS PASSED")
 

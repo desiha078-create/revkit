@@ -155,7 +155,9 @@ never swallowed, never silently empty.
 | format sniffing (PE / ELF / Mach-O / ZIP / APK / ASAR / WASM) | done |
 | PE headers, sections, **import table** | done |
 | ELF headers, sections, **symbol table** | done |
-| PE resources / digital signature / relocations | not yet — declared in `coverage.missing` |
+| PE resource tree: type names + leaf count | done (payloads not decoded) |
+| PE certificate table presence | done (PKCS#7 blob not validated) |
+| PE relocations | not yet — declared in `coverage.missing` |
 | PE exports name table | not yet |
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
 | APK: entries, dex files, ABIs, v1 signature presence | done |
@@ -183,6 +185,9 @@ field is missing, that is a bug — please open an issue.
   `tests/smoke_formats.py`
 - **M6** (done) — WASM section inventory, including a truncated-module fixture
   that must be reported as `truncated: true` rather than parsed silently
+- **M7** (done) — closing gaps instead of adding formats: PE resource tree
+  (type names + leaf count), PE certificate table presence, WASM export names.
+  `coverage.missing` for a PE shrank from 3 items to 2, and WASM from 4 to 3.
 
 ---
 

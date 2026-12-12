@@ -230,6 +230,27 @@ def _leb128(data, off):
     return None, off
 
 
+def _wasm_exports(data, off, end, limit=64):
+    """Export section: count + names. Returns (count, names); names may be a prefix."""
+    count, p = _leb128(data, off)
+    if count is None:
+        return None, []
+    names = []
+    for _ in range(min(count, limit)):
+        nlen, p = _leb128(data, p)
+        if nlen is None or p + nlen > end:
+            break
+        names.append(data[p:p + nlen].decode("utf-8", "replace"))
+        p += nlen
+        if p + 1 > end:
+            break
+        p += 1                      # export kind
+        _, p = _leb128(data, p)     # index
+        if p is None:
+            break
+    return count, names
+
+
 def parse_wasm(path):
     """Section-level WASM inventory. Types, imports and code bodies are NOT decoded (declared)."""
     size = os.path.getsize(path)
@@ -243,6 +264,7 @@ def parse_wasm(path):
         lim.append("unexpected binary version %d (spec version is 1)" % version)
         miss.append("wasm_version")
     sections, off, truncated = [], 8, False
+    imp = exp = None
     while off < len(data):
         sid = data[off]
         ssize, noff = _leb128(data, off + 1)
@@ -264,11 +286,20 @@ def parse_wasm(path):
             nlen, nstart = _leb128(data, noff)
             if nlen and nstart + nlen <= len(data):
                 entry["name"] = "custom:" + data[nstart:nstart + nlen].decode("utf-8", "replace")
+        if sid == 7 and exp is None:
+            exp = (noff, noff + ssize)
         sections.append(entry)
         off = noff + ssize
+    exp_count, exp_names = None, []
+    if exp:
+        exp_count, exp_names = _wasm_exports(data, exp[0], exp[1])
+        if exp_count is not None:
+            miss = [m for m in miss if m != "export_entries"]
     summary = {"version": version, "bytes_read": len(data), "file_size": size,
                "sections": len(sections),
                "section_names": [s["name"] for s in sections],
+               "export_count": exp_count,
+               "export_names": exp_names[:16],
                "truncated": truncated}
     for s in sections:
         obs.append({"kind": "wasm.section", "at": s["at"],
@@ -416,11 +447,103 @@ def parse_macho(path):
     return summary, lim, miss, obs
 
 
+# ---------- PE resources / certificate table ----------
+RT_NAMES = {1: "cursor", 2: "bitmap", 3: "icon", 4: "menu", 5: "dialog", 6: "string",
+            7: "fontdir", 8: "font", 9: "accelerator", 10: "rcdata", 11: "messagetable",
+            12: "groupcursor", 14: "groupicon", 16: "version", 17: "dlginclude",
+            19: "plugplay", 21: "anicursor", 22: "aniicon", 23: "html", 24: "manifest"}
+
+
+def _res_name(data, base, field):
+    """Decode a resource directory name: high bit means a UTF-16 string offset."""
+    if not field & 0x80000000:
+        return None
+    off = base + (field & 0x7FFFFFFF)
+    if off + 2 > len(data):
+        return "?"
+    n = u16(data, off)
+    raw = data[off + 2:off + 2 + n * 2]
+    return raw.decode("utf-16-le", "replace") or "?"
+
+
+def pe_resources(path):
+    """Walk the resource directory tree: type names + leaf count. Payloads are not decoded."""
+    meta = _pe_meta(path)
+    if not meta:
+        return {}, ["pe headers unreadable"], ["resources"], []
+    opt, secs = meta["opt"], meta["secs"]
+    rva, size = u32(opt, meta["dd"] + 16), u32(opt, meta["dd"] + 20)
+    if not rva or not size:
+        return ({"resource_types": [], "resource_leaves": 0},
+                ["no resource directory: this image carries no resources"],
+                [], [])
+    base = _rva2off(secs, rva)
+    if base is None:
+        return {}, ["resource directory RVA is not mapped"], ["resources"], []
+    with open(path, "rb") as f:
+        data = f.read()
+    types, leaves = [], [0]
+
+    def walk(off, depth):
+        if depth > 2 or off + 16 > len(data) or leaves[0] > 512:
+            return
+        named, ids = u16(data, off + 12), u16(data, off + 14)
+        for i in range(min(named + ids, 32)):
+            e = off + 16 + i * 8
+            if e + 8 > len(data):
+                break
+            name, ptr = u32(data, e), u32(data, e + 4)
+            if ptr & 0x80000000:
+                if depth == 0:
+                    if name & 0x80000000:
+                        types.append(_res_name(data, base, name))
+                    else:
+                        types.append(RT_NAMES.get(name, "id:%d" % name))
+                walk(base + (ptr & 0x7FFFFFFF), depth + 1)
+            else:
+                leaves[0] += 1
+
+    walk(base, 0)
+    obs = [{"kind": "pe.resource_type", "value": t} for t in types]
+    obs.append({"kind": "pe.resource_leaves", "value": leaves[0]})
+    return ({"resource_types": types, "resource_leaves": leaves[0]},
+            [], ["resource_payloads"], obs)
+
+
+def pe_signature(path):
+    """Certificate table presence. The PKCS#7 blob itself is not validated."""
+    meta = _pe_meta(path)
+    if not meta:
+        return {}, ["pe headers unreadable"], ["digital_signature"], []
+    opt = meta["opt"]
+    off = u32(opt, meta["dd"] + 32)
+    size = u32(opt, meta["dd"] + 36)
+    if not size:
+        return ({"signed": False, "certificate_table_bytes": 0},
+                ["no certificate table: image is unsigned"], [], [])
+    lim = ["certificate blob is not parsed or validated (no chain, no digest check)"]
+    with open(path, "rb") as f:
+        f.seek(off)
+        head = f.read(8)
+    obs = [{"kind": "pe.certificate_table", "at": "file+0x%X" % off,
+            "value": {"bytes": size}}]
+    summary = {"signed": True, "certificate_table_bytes": size,
+               "certificate_offset": hex(off)}
+    if len(head) >= 8:
+        length, rev, ctype = u32(head, 0), u16(head, 4), u16(head, 6)
+        summary.update({"win_cert_length": length, "win_cert_revision": hex(rev),
+                        "win_cert_type": hex(ctype)})
+        obs.append({"kind": "pe.win_certificate", "at": "file+0x%X" % off,
+                    "value": {"length": length, "revision": hex(rev), "type": hex(ctype)}})
+        if size < 8:
+            lim.append("certificate table smaller than a WIN_CERTIFICATE header")
+    return summary, lim, ["signature_pkcs7"], obs
+
+
 # ---------- PE ----------
 def parse_pe(path, head):
-    # M1 parses headers + imports. Anything still unparsed is declared, so
-    # coverage stays honest instead of silently claiming "complete".
-    obs, lim, miss = [], [], ["resources", "digital_signature", "relocations"]
+    # M7 parses resources and the certificate table; relocations are still declared.
+    obs, lim, miss = [], [], ["relocations"]
     fsize = os.path.getsize(path)
     if head[:2] != b"MZ":
         return None, ["not MZ"], ["pe"]
@@ -460,9 +583,17 @@ def parse_pe(path, head):
     obs += imp_obs
     lim += imp_lim
     miss += [m for m in imp_miss if m not in miss]
-    return {"machine": hex(machine), "pe32plus": pe32p, "image_base": hex(image_base),
-            "entry_rva": hex(entry), "sections": len(secs),
-            "section_names": [s["name"] for s in secs]}, lim, miss, obs
+    r_sum, r_lim, r_miss, r_obs = pe_resources(path)
+    s_sum, s_lim, s_miss, s_obs = pe_signature(path)
+    obs += r_obs + s_obs
+    lim += r_lim + s_lim
+    miss += [m for m in (r_miss + s_miss) if m not in miss]
+    summary = {"machine": hex(machine), "pe32plus": pe32p, "image_base": hex(image_base),
+               "entry_rva": hex(entry), "sections": len(secs),
+               "section_names": [s["name"] for s in secs]}
+    summary.update(r_sum or {})
+    summary.update(s_sum or {})
+    return summary, lim, miss, obs
 
 
 # ---------- ELF ----------
