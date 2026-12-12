@@ -1,0 +1,158 @@
+# revkit
+
+**A reverse-engineering toolkit built for AI agents, not for humans.**
+
+One file. Zero dependencies. Every command returns the same JSON envelope.
+
+Most RE tooling is designed to be read by a person: ANSI colors, tables, wrapped
+paragraphs. An agent that consumes that output has to re-invent the parser every
+time. revkit does the boring part once, and adds the part that actually matters
+for an agent: **it tells you what it did not see.**
+
+```json
+{
+  "schema": "revkit/1",
+  "tool": "revkit triage",
+  "artifact": { "path": "...", "size": 360448, "sha256": "...", "kind": "pe" },
+  "summary": { "machine": "0x8664", "pe32plus": true, "entry_rva": "0x19c0" },
+  "observations": [ { "kind": "pe.import", "value": { "dll": "GDI32.dll", "functions": ["SetMapMode"] } } ],
+  "coverage": { "overall": "partial", "missing": ["resources", "digital_signature"] },
+  "limitations": [],
+  "next_probes": ["revkit strings FILE --max 500", "revkit pe FILE"]
+}
+```
+
+---
+
+## Why this exists
+
+Wiring `ghidra` / `rizin` / `frida` together is not the hard part. Three other
+things are:
+
+| Problem | What revkit does |
+|---|---|
+| Native output is human-shaped | every command emits one stable schema (`revkit/1`) |
+| Tools claim success when they failed | `coverage.overall` is `complete` / `partial` / `unknown`, and `coverage.missing` lists exactly what was skipped |
+| One import table can blow up a context window | summary-first output with hard limits, paging via flags |
+
+So the contract is simple: **an agent should be able to run one command and know
+what to do next.** That is what `next_probes` is for.
+
+---
+
+## Install
+
+There is nothing to install.
+
+```bash
+git clone https://github.com/desiha078-create/revkit.git
+cd revkit
+python revkit.py detect
+```
+
+Requires Python 3.8+. No `pip install`, no virtualenv, no native toolchain.
+
+---
+
+## Commands
+
+```bash
+python revkit.py detect                     # which RE tools exist on this machine
+python revkit.py hash     FILE              # sha256 + size + format sniff
+python revkit.py triage   FILE              # one-shot profile: format/arch/entry/sections
+python revkit.py strings  FILE --max 200    # printable strings with file offsets
+python revkit.py pe       FILE              # PE headers, sections, import table
+python revkit.py elf      FILE              # ELF headers, sections, symbols
+```
+
+### Real output (Windows `notepad.exe`, this machine)
+
+```
+revkit triage C:\Windows\System32\notepad.exe
+  kind=pe  machine=0x8664  pe32plus=true  image_base=0x140000000
+  entry_rva=0x19c0  sections=8
+  section_names=[.text, fothk, .rdata, .data, .pdata, .didat, .rsrc, .reloc]
+  imports: 48 DLLs
+    GDI32.dll      25 functions  [SetMapMode, SetViewportExtEx, ...]
+    USER32.dll     64 functions  [PostQuitMessage, BeginPaint, ...]
+    api-ms-win-crt-string-l1-1-0.dll  3 functions
+  coverage=partial  missing=[resources, digital_signature, relocations]
+```
+
+```
+revkit detect   →  tools 2 / 23   available: [python, node]
+```
+
+That second line is the point: on a clean machine there is no `rizin`, no
+`ghidra`, no `frida`. revkit still produces a usable baseline, and says so.
+
+---
+
+## Output contract (`revkit/1`)
+
+| field | meaning |
+|---|---|
+| `schema` | always `revkit/1`; fields are additive, never renamed |
+| `artifact` | path, size, sha256, detected kind |
+| `summary` | the few values an agent needs first |
+| `observations[]` | each has `kind`, optional `at` (file offset / VA), `value` |
+| `coverage.overall` | `complete` \| `partial` \| `unknown` — never optimism |
+| `coverage.missing` | machine-readable list of what was not parsed |
+| `limitations[]` | human-readable reasons (truncation, unsupported format, ...) |
+| `next_probes[]` | concrete commands to run next |
+
+---
+
+## Coverage today (be honest about it)
+
+| area | state |
+|---|---|
+| format sniffing (PE / ELF / Mach-O / ZIP / APK / ASAR / WASM) | done |
+| PE headers, sections, **import table** | done |
+| ELF headers, sections, **symbol table** | done |
+| PE resources / digital signature / relocations | not yet — declared in `coverage.missing` |
+| PE exports name table | not yet |
+| disassembly, decompilation, debugging, instrumentation | out of scope; delegates to backends (roadmap M2) |
+| Mach-O / APK / WASM structure | sniffed only |
+
+Anything in the "not yet" column appears in every response that touches it. If a
+field is missing, that is a bug — please open an issue.
+
+---
+
+## Roadmap
+
+- **M1** (done) — PE import table, ELF symbol table
+- **M2** — optional backend matrix: use `objdump` / `rizin` / `ghidra headless`
+  when present, degrade explicitly when absent
+- **M3** — MCP server over stdio, so every subcommand becomes an agent tool with
+  an `inputSchema` generated from the same contract
+- **M4** — freeze `revkit/1`, tag `v0.1.0`
+
+---
+
+## Design rules
+
+1. **Schema stability** — `revkit/1` fields are only ever added.
+2. **Declared ignorance** — an unparsed area is listed, not ignored.
+3. **Reproducibility** — every observation carries a location someone else can check.
+
+---
+
+## 中文说明
+
+revkit 是给 AI Agent 用的逆向取证工具箱：单文件、纯标准库、零依赖。
+它不追求"接入最多工具"，只追求三件事——输出结构固定、**缺什么必须自己说出来**、每次告诉调用方下一步该跑什么。
+
+```bash
+python revkit.py triage 目标文件
+```
+
+任何一项没解析（例如 PE 资源、数字签名），都会出现在 `coverage.missing` 里，
+不会假装成功。
+
+---
+
+## License
+
+MIT

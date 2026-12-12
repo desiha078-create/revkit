@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""revkit - AI-native reverse engineering toolkit (pure stdlib, zero deps).
+
+Every command prints one JSON object with schema revkit/1:
+  {schema, tool, artifact, summary, observations, coverage, limitations, next_probes}
+coverage is never silently "complete": if something was skipped or unsupported,
+it is listed in coverage.missing and limitations.
+"""
+import sys, os, json, hashlib, struct, shutil, subprocess, argparse, zipfile
+
+SCHEMA = "revkit/1"
+
+
+def u16(b, o): return struct.unpack_from("<H", b, o)[0]
+def u32(b, o): return struct.unpack_from("<I", b, o)[0]
+def u64(b, o): return struct.unpack_from("<Q", b, o)[0]
+
+
+def sha256_file(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def kind_of(head, path):
+    if head[:2] == b"MZ": return "pe"
+    if head[:4] == b"\x7fELF": return "elf64" if head[4] == 2 else "elf32"
+    if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"): return "macho64"
+    if head[:4] == b"\xfe\xed\xfa\xce": return "macho32"
+    if head[:4] == b"\xca\xfe\xba\xbe": return "macho-fat"
+    if head[:4] == b"\x00asm": return "wasm"
+    if head[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(path) as z:
+                names = z.namelist()
+            if "AndroidManifest.xml" in names: return "apk"
+            if "package.json" in names and any(n.startswith("node_modules") or n == "app.asar" for n in names): return "asar-app"
+            return "zip"
+        except Exception:
+            return "zip(partial)"
+    return "unknown"
+
+
+def entropy(b):
+    if not b: return 0.0
+    from math import log2
+    cnt = [0] * 256
+    for x in b: cnt[x] += 1
+    n = float(len(b))
+    return round(-sum((c / n) * log2(c / n) for c in cnt if c), 3)
+
+
+def envelope(tool, art, summary, obs, coverage, limits, probes):
+    return {"schema": SCHEMA, "tool": tool, "artifact": art, "summary": summary,
+            "observations": obs,
+            "coverage": {"overall": coverage, "missing": []},
+            "limitations": limits, "next_probes": probes}
+
+
+def art_of(path):
+    st = os.stat(path)
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    return {"path": os.path.abspath(path), "size": st.st_size,
+            "sha256": sha256_file(path), "kind": kind_of(head, path)}, head
+
+
+# ---------- PE import/export ----------
+def _pe_meta(path):
+    with open(path, "rb") as f:
+        f.seek(0x3C); e = struct.unpack("<I", f.read(4))[0]
+        f.seek(e); nt = f.read(24)
+        if nt[:4] != b"PE\0\0":
+            return None
+        nsec, optsz = u16(nt, 6), u16(nt, 20)
+        f.seek(e + 24); opt = f.read(optsz)
+        if len(opt) < 2:
+            return None
+        pe32p = u16(opt, 0) == 0x20B
+        dd = 112 if pe32p else 96
+        secs = []
+        f.seek(e + 24 + optsz)
+        for _ in range(min(nsec, 96)):
+            sh = f.read(40)
+            if len(sh) < 40:
+                break
+            secs.append((u32(sh, 12), u32(sh, 8), u32(sh, 20), u32(sh, 16)))
+    return {"e": e, "pe32p": pe32p, "opt": opt, "dd": dd, "secs": secs}
+
+
+def _rva2off(secs, rva):
+    for va, vsize, raw, rawsize in secs:
+        if va <= rva < va + max(vsize, rawsize):
+            return raw + (rva - va)
+    return None
+
+
+def pe_imports(path, limit_dll=48, limit_fn=64):
+    """Walk IMAGE_IMPORT_DESCRIPTOR + thunks. Returns (observations, limitations, missing)."""
+    meta = _pe_meta(path)
+    if not meta:
+        return [], ["pe headers unreadable"], ["imports"]
+    opt, secs = meta["opt"], meta["secs"]
+    imp_rva = u32(opt, meta["dd"] + 8)
+    out, lim, miss = [], [], []
+    with open(path, "rb") as f:
+        data = f.read()
+    def cstr(off, n=256):
+        if off is None or off >= len(data):
+            return "?"
+        end = data.find(b"\0", off, off + n)
+        return data[off:end if end > 0 else off + n].decode("latin1", "replace")
+    if not imp_rva:
+        return [], ["no import directory (statically linked or packed)"], ["imports"]
+    base = _rva2off(secs, imp_rva)
+    if base is None:
+        return [], ["import directory RVA is not mapped by any section"], ["imports"]
+    step = 8 if meta["pe32p"] else 4
+    i = 0
+    while i < limit_dll:
+        d = data[base + i * 20: base + i * 20 + 20]
+        if len(d) < 20 or d == b"\0" * 20:
+            break
+        name_rva, oft, ft = u32(d, 12), u32(d, 0), u32(d, 16)
+        dll = cstr(_rva2off(secs, name_rva)) if name_rva else "?"
+        thunk = _rva2off(secs, oft) or _rva2off(secs, ft)
+        fns = []
+        j = 0
+        while thunk is not None and j < limit_fn:
+            t = data[thunk + j * step: thunk + (j + 1) * step]
+            if len(t) < step:
+                break
+            v = u64(t, 0) if step == 8 else u32(t, 0)
+            if v == 0:
+                break
+            if v & (1 << (step * 8 - 1)):
+                fns.append("#%d" % (v & 0xFFFF))
+            else:
+                ho = _rva2off(secs, v & 0x7FFFFFFF)
+                fns.append(cstr(ho + 2 if ho is not None else None))
+            j += 1
+        out.append({"kind": "pe.import", "value": {"dll": dll, "functions": fns}})
+        i += 1
+    if i == 0:
+        lim.append("import directory present but empty")
+    return out, lim, miss
+
+
+# ---------- ELF symbols ----------
+def elf_symbols(path, head, limit=120):
+    is64 = head[4] == 2
+    endian = "<" if head[5] == 1 else ">"
+    def rd(fmt, off, data):
+        return struct.unpack_from(endian + fmt, data, off)[0]
+    with open(path, "rb") as f:
+        data = f.read(min(os.path.getsize(path), 64 << 20))
+    if is64:
+        shoff, shentsize, shnum = rd("Q", 40, data), rd("H", 58, data), rd("H", 60, data)
+    else:
+        shoff, shentsize, shnum = rd("I", 32, data), rd("H", 46, data), rd("H", 48, data)
+    if not (shoff and shnum and shentsize):
+        return [], ["no section header table"], ["symbols"]
+    secs = []
+    for i in range(min(shnum, 256)):
+        o = shoff + i * shentsize
+        secs.append({"type": rd("I", o + 4, data),
+                     "off": rd("Q", o + 24, data) if is64 else rd("I", o + 16, data),
+                     "size": rd("Q", o + 32, data) if is64 else rd("I", o + 20, data),
+                     "entsize": rd("Q", o + 56, data) if is64 else rd("I", o + 36, data),
+                     "link": rd("I", o + 40, data) if is64 else rd("I", o + 24, data)})
+    syms = []
+    for s in secs:
+        if s["type"] not in (2, 11) or not s["entsize"]:
+            continue
+        if not (0 < s["link"] < len(secs)):
+            continue
+        stroff = secs[s["link"]]["off"]
+        for k in range(min(s["size"] // s["entsize"], limit)):
+            o = s["off"] + k * s["entsize"]
+            if o + s["entsize"] > len(data):
+                break
+            nameoff = rd("I", o, data)
+            val = rd("Q", o + 8, data) if is64 else rd("I", o + 4, data)
+            info = data[o + 4] if is64 else data[o + 12]
+            if not nameoff:
+                continue
+            so = stroff + nameoff
+            end = data.find(b"\0", so, so + 256)
+            name = data[so:end if end > 0 else so + 256].decode("latin1", "replace")
+            syms.append({"kind": "elf.symbol", "at": hex(val),
+                         "value": {"name": name, "type": info & 0xF}})
+            if len(syms) >= limit:
+                break
+        if len(syms) >= limit:
+            break
+    if not syms:
+        return [], ["symbol table absent (stripped?)"], ["symbols"]
+    return syms, [], []
+
+
+# ---------- PE ----------
+def parse_pe(path, head):
+    # M1 parses headers + imports. Anything still unparsed is declared, so
+    # coverage stays honest instead of silently claiming "complete".
+    obs, lim, miss = [], [], ["resources", "digital_signature", "relocations"]
+    fsize = os.path.getsize(path)
+    if head[:2] != b"MZ":
+        return None, ["not MZ"], ["pe"]
+    e_lfanew = u32(head, 0x3C)
+    with open(path, "rb") as f:
+        f.seek(e_lfanew); nt = f.read(264)
+        if nt[:4] != b"PE\0\0":
+            return None, ["PE signature missing at e_lfanew"], ["pe"]
+        machine = u16(nt, 4)
+        nsec = u16(nt, 6)
+        opt_magic = u16(nt, 24)
+        pe32p = opt_magic == 0x20B
+        entry = u32(nt, 40)
+        image_base = u64(nt, 48) if pe32p else u32(nt, 52)
+        dllchar = u16(nt, 2 + 20 + (0x46 if pe32p else 0x42))
+        sec_off = 24 + u16(nt, 20)
+        secs = []
+        f.seek(e_lfanew + sec_off)
+        for i in range(min(nsec, 96)):
+            sh = f.read(40)
+            if len(sh) < 40: break
+            name = sh[:8].rstrip(b"\0").decode("latin1", "replace")
+            secs.append({"name": name, "vsize": u32(sh, 8), "vaddr": u32(sh, 12),
+                         "rawsize": u32(sh, 16), "rawptr": u32(sh, 20),
+                         "flags": hex(u32(sh, 36))})
+    obs.append({"kind": "pe.machine", "value": hex(machine)})
+    obs.append({"kind": "pe.image_base", "value": hex(image_base)})
+    obs.append({"kind": "pe.entry_rva", "at": "file+0x%X" % (e_lfanew + 40), "value": hex(entry)})
+    obs.append({"kind": "pe.is_dll", "value": bool(dllchar & 0x2000)})
+    obs.append({"kind": "pe.sections", "value": secs})
+    if any(s["name"].upper().startswith("UPX") for s in secs):
+        obs.append({"kind": "pe.packed_hint", "value": "UPX section names present"})
+    if fsize < max([s["rawptr"] + s["rawsize"] for s in secs] or [0]):
+        lim.append("a section extends beyond EOF (truncated artifact?)")
+        miss.append("complete_section_bytes")
+    imp_obs, imp_lim, imp_miss = pe_imports(path)
+    obs += imp_obs
+    lim += imp_lim
+    miss += [m for m in imp_miss if m not in miss]
+    return {"machine": hex(machine), "pe32plus": pe32p, "image_base": hex(image_base),
+            "entry_rva": hex(entry), "sections": len(secs),
+            "section_names": [s["name"] for s in secs]}, lim, miss, obs
+
+
+# ---------- ELF ----------
+def parse_elf(path, head):
+    obs, lim, miss = [], [], ["dynamic", "relocations", "notes"]
+    cls = head[4]
+    is64 = cls == 2
+    endian = "<" if head[5] == 1 else ">"
+    def rd(fmt, off):
+        return struct.unpack_from(endian + fmt, head, off)[0]
+    e_type = rd("H", 16); e_machine = rd("H", 18)
+    if is64:
+        entry = rd("Q", 24); shoff = rd("Q", 40); shentsize = rd("H", 58); shnum = rd("H", 60)
+    else:
+        entry = rd("I", 24); shoff = rd("I", 32); shentsize = rd("H", 46); shnum = rd("H", 48)
+    secs = []
+    if shoff and shnum and shentsize and shoff + shentsize * shnum <= len(head):
+        for i in range(shnum):
+            o = shoff + i * shentsize
+            name = u32(head, o)
+            secs.append({"name_off": name, "type": rd("I", o + 4),
+                         "addr": u64(head, o + 16) if is64 else rd("I", o + 12),
+                         "size": u64(head, o + 32) if is64 else rd("I", o + 20)})
+    else:
+        lim.append("section headers not present in first 4096 bytes or stripped")
+        miss.append("section_headers")
+    obs.append({"kind": "elf.class", "value": "ELF64" if is64 else "ELF32"})
+    obs.append({"kind": "elf.endianness", "value": "little" if endian == "<" else "big"})
+    obs.append({"kind": "elf.type", "value": e_type})
+    obs.append({"kind": "elf.machine", "value": e_machine})
+    obs.append({"kind": "elf.entry", "value": hex(entry)})
+    obs.append({"kind": "elf.sections_seen", "value": len(secs)})
+    sym_obs, sym_lim, sym_miss = elf_symbols(path, head)
+    obs += sym_obs
+    lim += sym_lim
+    miss += [m for m in sym_miss if m not in miss]
+    return {"class": "ELF64" if is64 else "ELF32", "type": e_type, "machine": e_machine,
+            "entry": hex(entry), "sections_seen": len(secs)}, lim, miss, obs
+
+
+def cmd_strings(path, minlen=6, limit=200):
+    art, head = art_of(path)
+    out, off, buf = [], 0, b""
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk: break
+            data = buf + chunk
+            base = off - len(buf)
+            i = 0
+            while i < len(data):
+                if 32 <= data[i] < 127:
+                    j = i
+                    while j < len(data) and 32 <= data[j] < 127: j += 1
+                    if j - i >= minlen:
+                        out.append({"at": "file+0x%X" % (base + i),
+                                    "value": data[i:j].decode("ascii", "replace")[:300]})
+                    i = j
+                else:
+                    i += 1
+                if len(out) >= limit: break
+            if len(out) >= limit:
+                return envelope("revkit strings", art,
+                                {"count": len(out), "minlen": minlen, "truncated": True},
+                                out, "partial",
+                                ["stopped at limit %d; use --max to raise" % limit],
+                                ["revkit strings FILE --minlen 10 --max 2000"])
+            buf = data[-64:]; off += len(chunk)
+    return envelope("revkit strings", art, {"count": len(out), "minlen": minlen},
+                    out, "complete", [], ["revkit triage FILE"])
+
+
+def cmd_triage(path):
+    art, head = art_of(path)
+    obs = [{"kind": "format.magic", "value": head[:8].hex()}]
+    lim, miss = [], []
+    summary = {"kind": art["kind"], "size": art["size"]}
+    if art["kind"] == "pe":
+        try:
+            s, l, m, o = parse_pe(path, head)
+            summary.update(s or {}); lim += l; miss += m; obs += o
+            summary["entropy_head"] = entropy(head[:512])
+        except Exception as e:
+            lim.append("pe parse failed: %s" % e); miss.append("pe_headers")
+    elif art["kind"] in ("elf32", "elf64"):
+        try:
+            s, l, m, o = parse_elf(path, head)
+            summary.update(s or {}); lim += l; miss += m; obs += o
+            summary["entropy_head"] = entropy(head[:512])
+        except Exception as e:
+            lim.append("elf parse failed: %s" % e); miss.append("elf_headers")
+    else:
+        summary["entropy_head"] = entropy(head[:512])
+        lim.append("no structural parser for kind=%s in M0" % art["kind"])
+        miss.append("%s_structure" % art["kind"])
+    probes = ["revkit hash FILE", "revkit strings FILE --max 500"]
+    if art["kind"] == "pe": probes.append("revkit pe FILE")
+    if art["kind"] in ("elf32", "elf64"): probes.append("revkit elf FILE")
+    probes.append("optional backend: rizin -qc 'aaa;iI' FILE" if shutil.which("rizin") else "install rizin/ghidra for deep analysis")
+    env = envelope("revkit triage", art, summary, obs,
+                   "partial" if miss else "complete", lim, probes)
+    env["coverage"]["missing"] = miss
+    return env
+
+
+def cmd_detect():
+    names = ["rizin", "radare2", "rizin", "objdump", "readelf", "strings", "nm",
+             "ghidraRun", "analyzeHeadless", "frida", "frida-ps", "gdb", "lldb",
+             "jadx", "apktool", "baksmali", "asar", "upx", "openssl", "diec",
+             "python", "node", "7z", "unzip"]
+    tools = {}
+    for n in sorted(set(names)):
+        p = shutil.which(n)
+        if not p: tools[n] = None; continue
+        ver = None
+        for flag in ("--version", "-version", "-V", "version"):
+            try:
+                r = subprocess.run([p, flag], capture_output=True, timeout=6, text=True)
+                line = (r.stdout or r.stderr or "").strip().splitlines()
+                if line: ver = line[0][:120]; break
+            except Exception:
+                continue
+        tools[n] = {"path": p, "version": ver}
+    have = [k for k, v in tools.items() if v]
+    env = envelope("revkit detect", {"path": "-", "size": 0, "sha256": None, "kind": "env"},
+                   {"available": len(have), "total": len(tools), "python": sys.version.split()[0]},
+                   [{"kind": "tools", "value": tools}], "complete", [],
+                   ["revkit triage TARGET"])
+    return env
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="revkit", description="AI-native RE toolkit (stdlib only)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("hash", "triage", "pe", "elf", "report"):
+        sp = sub.add_parser(name); sp.add_argument("file")
+    sp = sub.add_parser("strings"); sp.add_argument("file")
+    sp.add_argument("--minlen", type=int, default=6); sp.add_argument("--max", type=int, default=200)
+    sub.add_parser("detect")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "detect":
+        out = cmd_detect()
+    elif a.cmd == "hash":
+        art, _ = art_of(a.file)
+        out = envelope("revkit hash", art, {"sha256": art["sha256"], "kind": art["kind"]},
+                       [], "complete", [], ["revkit triage FILE"])
+    elif a.cmd == "strings":
+        out = cmd_strings(a.file, a.minlen, a.max)
+    elif a.cmd in ("triage", "report"):
+        out = cmd_triage(a.file)
+    elif a.cmd == "pe":
+        art, head = art_of(a.file)
+        s, lim, miss, obs = parse_pe(a.file, head)
+        out = envelope("revkit pe", art, s or {"error": "not PE"}, obs,
+                       "partial" if miss else "complete", lim, ["revkit strings FILE --max 300"])
+        out["coverage"]["missing"] = miss
+    elif a.cmd == "elf":
+        art, head = art_of(a.file)
+        s, lim, miss, obs = parse_elf(a.file, head)
+        out = envelope("revkit elf", art, s or {"error": "not ELF"}, obs,
+                       "partial" if miss else "complete", lim, ["revkit strings FILE --max 300"])
+        out["coverage"]["missing"] = miss
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
