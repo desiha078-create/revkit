@@ -160,7 +160,7 @@ never swallowed, never silently empty.
 | PE base relocations: block count + type distribution | done |
 | PE exports name table | not yet |
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
-| APK: entries, dex files, ABIs, v1 signature presence, **binary AXML manifest (package / version / min-max SDK / permissions)**, **v2/v3 signing block** | done |
+| APK: entries, dex files **with class/method/string counts**, ABIs, v1 signature presence, **binary AXML manifest (package / version / min-max SDK / permissions)**, **v2/v3 signing block** | done |
 | ASAR (Electron): nested Pickle header, file tree, sizes, **integrity block presence** | done |
 | Mach-O: header, cputype/filetype, LC_SEGMENT_64 names, **dylib dependencies**, **symbols**, **code-signature entitlements** | done — `missing` is empty |
 | WASM: version, section list, custom-section names, **function type signatures**, **import module/field/kind**, **export names**, truncation detection | done |
@@ -216,6 +216,11 @@ field is missing, that is a bug — please open an issue.
   names) and ASAR integrity-block presence. ASAR notes when a header carries no
   integrity data at all: such an archive is not tamper-checked, which is a
   security-relevant fact rather than a parsing gap.
+- **M15** (done) — APK dex header counts (classes / methods / strings per dex, no
+  decompilation), WASM code-body count and bytes, ASAR unpacked-entry count.
+  **WASM and APK now also reach `coverage.missing: []`** on well-formed input.
+  Four of six formats are fully parsed; PE and ASAR each keep one declared gap
+  that is content decoding rather than structure.
 
 ---
 

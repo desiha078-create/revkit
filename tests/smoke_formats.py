@@ -27,31 +27,35 @@ def check_apk():
     assert env["artifact"]["kind"] == "apk", env["artifact"]["kind"]
     assert s["entries"] == 8, s["entries"]
     assert s["dex_files"] == 2 and s["dex_names"] == ["classes.dex", "classes2.dex"], s["dex_names"]
-    assert s["dex_bytes"] == 316, s["dex_bytes"]
+    assert s["dex_bytes"] == 352, s["dex_bytes"]
+    assert s["dex_class_defs"] == 4, s["dex_class_defs"]
+    assert s["dex_method_ids"] == 25, s["dex_method_ids"]
+    assert s["dex_string_ids"] == 50, s["dex_string_ids"]
     assert s["native_abis"] == ["arm64-v8a"], s["native_abis"]
     assert s["has_manifest"] and s["manifest_is_binary_xml"], s
     assert s["v1_signature_files"] == 2, s["v1_signature_files"]
     assert env["coverage"]["overall"] == "partial", env["coverage"]
-    assert "dex_code" in env["coverage"]["missing"], env["coverage"]["missing"]
-    print("apk ok: entries=%d dex=%d dex_bytes=%d abis=%s sig=%d missing=%s"
-          % (s["entries"], s["dex_files"], s["dex_bytes"], s["native_abis"],
-             s["v1_signature_files"], env["coverage"]["missing"]))
+    assert env["coverage"]["missing"] == ["manifest_attributes"], env["coverage"]["missing"]
+    print("apk ok: entries=%d dex=%d dex_bytes=%d classes=%d methods=%d abis=%s sig=%d"
+          % (s["entries"], s["dex_files"], s["dex_bytes"], s["dex_class_defs"],
+             s["dex_method_ids"], s["native_abis"], s["v1_signature_files"]))
 
 
 def check_asar():
     env = triage("sample.asar")
     s = env["summary"]
     assert env["artifact"]["kind"] == "asar", env["artifact"]["kind"]
-    assert s["header_bytes"] == 291, s["header_bytes"]
-    assert s["data_start"] == "0x133", s["data_start"]
+    assert s["header_bytes"] == 307, s["header_bytes"]
+    assert s["data_start"] == "0x143", s["data_start"]
     assert s["files"] == 2, s["files"]
     assert s["declared_bytes"] == 17, s["declared_bytes"]
     assert s["payload_bytes"] == 17, s["payload_bytes"]
     assert s["files_with_integrity"] == 1, s["files_with_integrity"]
     assert s["integrity_present"] is True, s["integrity_present"]
+    assert s["unpacked_entries"] == 1, s["unpacked_entries"]
     assert sorted(s["top_level"]) == ["README.md", "index.js"], s["top_level"]
     assert env["coverage"]["overall"] == "partial", env["coverage"]
-    assert "integrity_fields" not in env["coverage"]["missing"], env["coverage"]["missing"]
+    assert env["coverage"]["missing"] == ["file_payloads"], env["coverage"]["missing"]
     print("asar ok: header=%d data_start=%s files=%d declared=%d payload=%d"
           % (s["header_bytes"], s["data_start"], s["files"],
              s["declared_bytes"], s["payload_bytes"]))
@@ -84,7 +88,7 @@ def check_wasm():
     assert s["section_names"] == ["type", "function", "export", "code", "custom:name"], s["section_names"]
     assert s["truncated"] is False, s["truncated"]
     assert s["file_size"] == 38, s["file_size"]
-    assert "code_bodies" in env["coverage"]["missing"], env["coverage"]["missing"]
+    assert env["coverage"]["missing"] == ["import_entries"], env["coverage"]["missing"]
     print("wasm ok: version=%d sections=%d names=%s"
           % (s["version"], s["sections"], s["section_names"]))
 
@@ -194,10 +198,10 @@ def check_wasm_imports():
     assert s["import_kinds"] == {"func": 1}, s["import_kinds"]
     assert s["type_count"] == 1, s["type_count"]
     assert s["type_signatures"] == ["()->()"], s["type_signatures"]
-    assert env["coverage"]["missing"] == ["code_bodies"], env["coverage"]["missing"]
-    print("wasm imports ok: %s %s types=%s missing=%s"
+    assert env["coverage"]["missing"] == [], env["coverage"]["missing"]
+    print("wasm imports ok: %s %s types=%s code_bodies=%s"
           % (s["import_modules"], s["import_kinds"], s["type_signatures"],
-             env["coverage"]["missing"]))
+             s.get("code_bodies")))
 
 
 def check_no_parser_stays_honest():

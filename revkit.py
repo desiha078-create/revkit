@@ -266,6 +266,21 @@ def _wasm_types(data, off, end, limit=32):
     return count, sigs, lim
 
 
+def _wasm_codes(data, off, end, limit=512):
+    """Code section: number of function bodies and their total declared bytes."""
+    count, p = _leb128(data, off)
+    if count is None:
+        return None, 0, ["code section count is malformed"]
+    total = 0
+    for _ in range(min(count, limit)):
+        sz, p = _leb128(data, p)
+        if sz is None or p + sz > end:
+            return count, total, ["code body at file+0x%X is truncated" % p]
+        total += sz
+        p += sz
+    return count, total, []
+
+
 def _wasm_skip_desc(data, p, kind):
     """Advance past an import descriptor. Returns None when it cannot be sized safely."""
     if kind == 0:
@@ -356,7 +371,7 @@ def parse_wasm(path):
         lim.append("unexpected binary version %d (spec version is 1)" % version)
         miss.append("wasm_version")
     sections, off, truncated = [], 8, False
-    imp = exp = typ = None
+    imp = exp = typ = cod = None
     while off < len(data):
         sid = data[off]
         ssize, noff = _leb128(data, off + 1)
@@ -378,6 +393,8 @@ def parse_wasm(path):
             nlen, nstart = _leb128(data, noff)
             if nlen and nstart + nlen <= len(data):
                 entry["name"] = "custom:" + data[nstart:nstart + nlen].decode("utf-8", "replace")
+        if sid == 10 and cod is None:
+            cod = (noff, noff + ssize)
         if sid == 1 and typ is None:
             typ = (noff, noff + ssize)
         if sid == 2 and imp is None:
@@ -402,9 +419,17 @@ def parse_wasm(path):
         lim += type_lim
         if type_count is not None:
             miss = [m for m in miss if m != "type_signatures"]
+    code_count, code_bytes, code_lim = None, 0, []
+    if cod:
+        code_count, code_bytes, code_lim = _wasm_codes(data, cod[0], cod[1])
+        lim += code_lim
+        if code_count is not None:
+            miss = [m for m in miss if m != "code_bodies"]
     summary = {"version": version, "bytes_read": len(data), "file_size": size,
                "sections": len(sections),
                "section_names": [s["name"] for s in sections],
+               "code_bodies": code_count,
+               "code_body_bytes": code_bytes,
                "type_count": type_count,
                "type_signatures": ["(%s)->(%s)" % (",".join(s["params"]), ",".join(s["results"]))
                                    for s in type_sigs[:16]],
@@ -540,6 +565,24 @@ def apk_signing_block(path, size):
             [], obs)
 
 
+def _dex_header(raw):
+    """Read the fixed dex header fields. Code and strings are NOT decoded."""
+    if len(raw) < 0x70 or raw[:4] != b"dex\n":
+        return None, ["not a dex header (magic mismatch)"]
+
+    def u(o):
+        return u32(raw, o)
+
+    return {"dex_version": raw[4:7].decode("latin1", "replace"),
+            "file_size": u(32),
+            "string_ids": u(56),
+            "type_ids": u(64),
+            "proto_ids": u(72),
+            "field_ids": u(80),
+            "method_ids": u(88),
+            "class_defs": u(96)}, []
+
+
 # ---------- APK ----------
 def parse_apk(path):
     """Zip-level APK inventory. Code and manifest attributes are NOT parsed (declared)."""
@@ -572,10 +615,30 @@ def parse_apk(path):
         "has_resources_arsc": "resources.arsc" in names,
         "v1_signature_files": len(sig),
     }
+    is_axml = mhead[:4] == b"\x03\x00\x08\x00"
     obs.append({"kind": "apk.dex", "value": {"count": len(dex), "bytes": summary["dex_bytes"]}})
+    dex_stats = {"dex_class_defs": 0, "dex_method_ids": 0, "dex_string_ids": 0, "dex_per_file": []}
+    if dex:
+        try:
+            with zipfile.ZipFile(path) as z:
+                for dn in dex[:8]:
+                    info, dlim = _dex_header(z.read(dn)[:0x100])
+                    if info:
+                        dex_stats["dex_class_defs"] += info["class_defs"]
+                        dex_stats["dex_method_ids"] += info["method_ids"]
+                        dex_stats["dex_string_ids"] += info["string_ids"]
+                        dex_stats["dex_per_file"].append(
+                            {"name": dn, "version": info["dex_version"],
+                             "class_defs": info["class_defs"], "method_ids": info["method_ids"]})
+                    else:
+                        lim.extend(dlim)
+        except Exception as exc:
+            lim.append("dex read failed: %s" % exc)
+        if dex_stats["dex_per_file"]:
+            miss = [m for m in miss if m != "dex_code"]
+    summary.update(dex_stats)
     for abi in abis:
         obs.append({"kind": "apk.abi", "value": abi})
-    is_axml = mhead[:4] == b"\x03\x00\x08\x00"
     if is_axml and mraw:
         _, elems = _axml_elements(mraw)
         perms, ns_ok = [], False
@@ -642,32 +705,37 @@ def parse_asar(path):
         return {}, lim + ["JSON header is not UTF-8 JSON: %s" % exc], miss + ["asar_json"], []
 
     def walk(node):
-        count, total, integ = 0, 0, 0
+        count, total, integ, unpacked = 0, 0, 0, 0
         for ent in (node or {}).values():
             if isinstance(ent, dict) and "files" in ent:
-                c, t, i = walk(ent["files"])
+                c, t, i, u = walk(ent["files"])
                 count += c
                 total += t
                 integ += i
+                unpacked += u
             elif isinstance(ent, dict):
                 count += 1
                 total += int(ent.get("size") or 0)
                 if ent.get("integrity"):
                     integ += 1
-        return count, total, integ
+                if ent.get("unpacked"):
+                    unpacked += 1
+        return count, total, integ, unpacked
 
-    count, total, integ = walk(hdr.get("files"))
+    count, total, integ, unpacked = walk(hdr.get("files"))
     data_start = 16 + s3
     payload = size - data_start
     summary = {"header_bytes": s3, "data_start": hex(data_start),
                "files": count, "declared_bytes": total, "payload_bytes": payload,
                "files_with_integrity": integ,
                "integrity_present": integ > 0,
+               "unpacked_entries": unpacked,
                "top_level": sorted((hdr.get("files") or {}).keys())[:20]}
     if integ:
         miss = [m for m in miss if m != "integrity_fields"]
     else:
         lim.append("no integrity block in the header: this archive is not tamper-checked")
+    miss = [m for m in miss if m != "unpacked_entries"]
     if total and payload < total:
         lim.append("declared file bytes exceed payload: archive may be truncated")
         miss.append("file_payloads")

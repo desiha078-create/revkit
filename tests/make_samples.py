@@ -11,12 +11,26 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "samples")
 
 
+def _fake_dex(n_classes, n_methods, n_strings):
+    """A dex file whose header counts are real values (no code behind them)."""
+    h = bytearray(0x70)
+    h[0:8] = b"dex\n035\x00"
+    struct.pack_into("<I", h, 32, 0x70)          # file_size
+    struct.pack_into("<I", h, 36, 0x70)          # header_size
+    struct.pack_into("<I", h, 40, 0x12345678)    # endian_tag
+    struct.pack_into("<I", h, 56, n_strings)     # string_ids_size
+    struct.pack_into("<I", h, 64, 5)             # type_ids_size
+    struct.pack_into("<I", h, 88, n_methods)     # method_ids_size
+    struct.pack_into("<I", h, 96, n_classes)     # class_defs_size
+    return bytes(h) + b"\x00" * 64
+
+
 def make_apk(path):
     """Minimal APK-shaped zip: binary manifest, 2 dex, v2-style META-INF, one ABI."""
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("AndroidManifest.xml", b"\x03\x00\x08\x00" + b"\x00" * 60)
-        z.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 200)
-        z.writestr("classes2.dex", b"dex\n035\x00" + b"\x00" * 100)
+        z.writestr("classes.dex", _fake_dex(3, 20, 40))
+        z.writestr("classes2.dex", _fake_dex(1, 5, 10))
         z.writestr("META-INF/CERT.RSA", b"\x30\x82" + b"\x00" * 40)
         z.writestr("META-INF/CERT.SF", b"Signature-Version: 1.0\r\n")
         z.writestr("resources.arsc", b"\x02\x00\x0c\x00" + b"\x00" * 32)
@@ -30,7 +44,7 @@ def make_asar(path):
         "index.js": {"size": 12, "offset": "0",
                      "integrity": {"algorithm": "SHA256", "hash": "a" * 64,
                                    "blockSize": 4194304, "blocks": ["a" * 64]}},
-        "README.md": {"size": 5, "offset": "12"},
+        "README.md": {"size": 5, "offset": "12", "unpacked": True},
     }}
     jb = json.dumps(header, separators=(",", ":")).encode("utf-8")
     s3 = len(jb)
@@ -133,7 +147,7 @@ def make_apk_axml(path):
     axml = struct.pack("<HHI", 3, 8, 8 + len(body)) + body
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("AndroidManifest.xml", axml)
-        z.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 200)
+        z.writestr("classes.dex", _fake_dex(1, 2, 5))
         z.writestr("META-INF/CERT.RSA", b"\x30\x82" + b"\x00" * 40)
     return len(axml)
 
