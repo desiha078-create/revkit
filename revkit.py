@@ -230,6 +230,42 @@ def _leb128(data, off):
     return None, off
 
 
+WASM_VALTYPES = {0x7F: "i32", 0x7E: "i64", 0x7D: "f32", 0x7C: "f64",
+                 0x7B: "v128", 0x70: "funcref", 0x6F: "externref", 0x40: "empty"}
+
+
+def _wasm_types(data, off, end, limit=32):
+    """Type section: function signatures as (params, results) value-type names."""
+    count, p = _leb128(data, off)
+    if count is None:
+        return None, [], ["type section count is malformed"]
+    sigs, lim = [], []
+    for _ in range(min(count, limit)):
+        if p >= end:
+            lim.append("type section ended early")
+            break
+        if data[p] != 0x60:
+            lim.append("type entry at file+0x%X is not a func type (0x60)" % p)
+            break
+        p += 1
+        nparams, p = _leb128(data, p)
+        if nparams is None or p + nparams > end:
+            lim.append("parameter vector truncated")
+            break
+        params = [WASM_VALTYPES.get(data[p + i], "0x%02x" % data[p + i])
+                  for i in range(min(nparams, 64))]
+        p += nparams
+        nres, p = _leb128(data, p)
+        if nres is None or p + nres > end:
+            lim.append("result vector truncated")
+            break
+        results = [WASM_VALTYPES.get(data[p + i], "0x%02x" % data[p + i])
+                   for i in range(min(nres, 16))]
+        p += nres
+        sigs.append({"params": params, "results": results})
+    return count, sigs, lim
+
+
 def _wasm_skip_desc(data, p, kind):
     """Advance past an import descriptor. Returns None when it cannot be sized safely."""
     if kind == 0:
@@ -320,7 +356,7 @@ def parse_wasm(path):
         lim.append("unexpected binary version %d (spec version is 1)" % version)
         miss.append("wasm_version")
     sections, off, truncated = [], 8, False
-    imp = exp = None
+    imp = exp = typ = None
     while off < len(data):
         sid = data[off]
         ssize, noff = _leb128(data, off + 1)
@@ -342,6 +378,8 @@ def parse_wasm(path):
             nlen, nstart = _leb128(data, noff)
             if nlen and nstart + nlen <= len(data):
                 entry["name"] = "custom:" + data[nstart:nstart + nlen].decode("utf-8", "replace")
+        if sid == 1 and typ is None:
+            typ = (noff, noff + ssize)
         if sid == 2 and imp is None:
             imp = (noff, noff + ssize)
         if sid == 7 and exp is None:
@@ -358,9 +396,18 @@ def parse_wasm(path):
         imp_count, imp_entries, imp_kinds = _wasm_imports(data, imp[0], imp[1])
         if imp_count is not None:
             miss = [m for m in miss if m != "import_entries"]
+    type_count, type_sigs, type_lim = None, [], []
+    if typ:
+        type_count, type_sigs, type_lim = _wasm_types(data, typ[0], typ[1])
+        lim += type_lim
+        if type_count is not None:
+            miss = [m for m in miss if m != "type_signatures"]
     summary = {"version": version, "bytes_read": len(data), "file_size": size,
                "sections": len(sections),
                "section_names": [s["name"] for s in sections],
+               "type_count": type_count,
+               "type_signatures": ["(%s)->(%s)" % (",".join(s["params"]), ",".join(s["results"]))
+                                   for s in type_sigs[:16]],
                "export_count": exp_count,
                "export_names": exp_names[:16],
                "import_count": imp_count,
@@ -595,23 +642,32 @@ def parse_asar(path):
         return {}, lim + ["JSON header is not UTF-8 JSON: %s" % exc], miss + ["asar_json"], []
 
     def walk(node):
-        count, total = 0, 0
+        count, total, integ = 0, 0, 0
         for ent in (node or {}).values():
             if isinstance(ent, dict) and "files" in ent:
-                c, t = walk(ent["files"])
+                c, t, i = walk(ent["files"])
                 count += c
                 total += t
+                integ += i
             elif isinstance(ent, dict):
                 count += 1
                 total += int(ent.get("size") or 0)
-        return count, total
+                if ent.get("integrity"):
+                    integ += 1
+        return count, total, integ
 
-    count, total = walk(hdr.get("files"))
+    count, total, integ = walk(hdr.get("files"))
     data_start = 16 + s3
     payload = size - data_start
     summary = {"header_bytes": s3, "data_start": hex(data_start),
                "files": count, "declared_bytes": total, "payload_bytes": payload,
+               "files_with_integrity": integ,
+               "integrity_present": integ > 0,
                "top_level": sorted((hdr.get("files") or {}).keys())[:20]}
+    if integ:
+        miss = [m for m in miss if m != "integrity_fields"]
+    else:
+        lim.append("no integrity block in the header: this archive is not tamper-checked")
     if total and payload < total:
         lim.append("declared file bytes exceed payload: archive may be truncated")
         miss.append("file_payloads")

@@ -161,9 +161,9 @@ never swallowed, never silently empty.
 | PE exports name table | not yet |
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
 | APK: entries, dex files, ABIs, v1 signature presence, **binary AXML manifest (package / version / min-max SDK / permissions)**, **v2/v3 signing block** | done |
-| ASAR (Electron): nested Pickle header, file tree, sizes | done |
+| ASAR (Electron): nested Pickle header, file tree, sizes, **integrity block presence** | done |
 | Mach-O: header, cputype/filetype, LC_SEGMENT_64 names, **dylib dependencies**, **symbols**, **code-signature entitlements** | done — `missing` is empty |
-| WASM: version, section list, custom-section names, **import module/field/kind**, **export names**, truncation detection | done |
+| WASM: version, section list, custom-section names, **function type signatures**, **import module/field/kind**, **export names**, truncation detection | done |
 
 Anything in the "not yet" column appears in every response that touches it. If a
 field is missing, that is a bug — please open an issue.
@@ -212,6 +212,10 @@ field is missing, that is a bug — please open an issue.
   `entitlements_present: false` with a reason, not silence.
   **Mach-O now also reports `coverage.missing: []`.**
   Two of six formats (ELF, Mach-O) are fully parsed.
+- **M14** (done) — WASM type signatures (`(params)->(results)` with value-type
+  names) and ASAR integrity-block presence. ASAR notes when a header carries no
+  integrity data at all: such an archive is not tamper-checked, which is a
+  security-relevant fact rather than a parsing gap.
 
 ---
 

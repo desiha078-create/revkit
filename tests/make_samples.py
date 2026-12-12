@@ -27,7 +27,9 @@ def make_apk(path):
 def make_asar(path):
     """Real Electron ASAR layout: [u32=4][u32 S1][u32 S2][u32 S3][json][data], S2=S1-4, S3=S2-4."""
     header = {"files": {
-        "index.js": {"size": 12, "offset": "0"},
+        "index.js": {"size": 12, "offset": "0",
+                     "integrity": {"algorithm": "SHA256", "hash": "a" * 64,
+                                   "blockSize": 4194304, "blocks": ["a" * 64]}},
         "README.md": {"size": 5, "offset": "12"},
     }}
     jb = json.dumps(header, separators=(",", ":")).encode("utf-8")

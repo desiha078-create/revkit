@@ -42,14 +42,16 @@ def check_asar():
     env = triage("sample.asar")
     s = env["summary"]
     assert env["artifact"]["kind"] == "asar", env["artifact"]["kind"]
-    assert s["header_bytes"] == 84, s["header_bytes"]
-    assert s["data_start"] == "0x64", s["data_start"]
+    assert s["header_bytes"] == 291, s["header_bytes"]
+    assert s["data_start"] == "0x133", s["data_start"]
     assert s["files"] == 2, s["files"]
     assert s["declared_bytes"] == 17, s["declared_bytes"]
     assert s["payload_bytes"] == 17, s["payload_bytes"]
+    assert s["files_with_integrity"] == 1, s["files_with_integrity"]
+    assert s["integrity_present"] is True, s["integrity_present"]
     assert sorted(s["top_level"]) == ["README.md", "index.js"], s["top_level"]
     assert env["coverage"]["overall"] == "partial", env["coverage"]
-    assert "integrity_fields" in env["coverage"]["missing"], env["coverage"]["missing"]
+    assert "integrity_fields" not in env["coverage"]["missing"], env["coverage"]["missing"]
     print("asar ok: header=%d data_start=%s files=%d declared=%d payload=%d"
           % (s["header_bytes"], s["data_start"], s["files"],
              s["declared_bytes"], s["payload_bytes"]))
@@ -183,6 +185,21 @@ def check_macho_signed():
     print("macho signed ok: ncmds=%d entitlements=%s" % (s["ncmds"], keys))
 
 
+def check_wasm_imports():
+    """Import entries and the type section describing their signature."""
+    env = triage("sample_wasm_imports.wasm")
+    s = env["summary"]
+    assert s["import_count"] == 1, s["import_count"]
+    assert s["import_modules"] == ["env"], s["import_modules"]
+    assert s["import_kinds"] == {"func": 1}, s["import_kinds"]
+    assert s["type_count"] == 1, s["type_count"]
+    assert s["type_signatures"] == ["()->()"], s["type_signatures"]
+    assert env["coverage"]["missing"] == ["code_bodies"], env["coverage"]["missing"]
+    print("wasm imports ok: %s %s types=%s missing=%s"
+          % (s["import_modules"], s["import_kinds"], s["type_signatures"],
+             env["coverage"]["missing"]))
+
+
 def check_no_parser_stays_honest():
     """A format we do not parse must say so, not return an empty success."""
     path = os.path.join(SAMPLES, "sample.asar")
@@ -201,6 +218,7 @@ def main():
     check_macho()
     check_macho_signed()
     check_wasm()
+    check_wasm_imports()
     check_wasm_truncated()
     check_pe_resources()
     check_elf()
