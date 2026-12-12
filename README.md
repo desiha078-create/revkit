@@ -66,6 +66,40 @@ python revkit.py elf      FILE              # ELF headers, sections, symbols
 python revkit.py disasm   FILE --count 40   # via rizin/r2/objdump; says "not attempted" if none
 ```
 
+## What real output looks like
+
+`--md` renders the same envelope as a report you can paste into an issue or a
+notes file:
+
+```
+$ python revkit.py --md triage app.asar
+
+## revkit triage
+
+| field | value |
+| --- | --- |
+| file | `app.asar` |
+| kind | `asar` |
+| size | 340 bytes |
+| sha256 | `17d0a868a6ea8c4d...` |
+| coverage | **partial** |
+| missing | `file_payloads` |
+
+### summary
+
+| key | value |
+| --- | --- |
+| header_bytes | `307` |
+| data_start | `0x143` |
+| files | `2` |
+| declared_bytes | `17` |
+| files_with_integrity | `1` |
+| unpacked_entries | `1` |
+```
+
+Note the `coverage` and `missing` rows: the report states what was **not** read
+before you act on it.
+
 ### Backend matrix (M2)
 
 Disassembly is delegated, never faked:
@@ -221,6 +255,10 @@ field is missing, that is a bug — please open an issue.
   **WASM and APK now also reach `coverage.missing: []`** on well-formed input.
   Four of six formats are fully parsed; PE and ASAR each keep one declared gap
   that is content decoding rather than structure.
+- **M16** (done) — usability pass: `--md` renders any envelope as a pasteable
+  report, MCP `tools/list` now publishes an `outputSchema` describing the
+  envelope (including the `coverage.overall` enum), and this README carries a
+  real rendered example instead of invented numbers.
 
 ---
 

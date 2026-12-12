@@ -18,6 +18,51 @@ import revkit
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "revkit", "version": "1.0.0"}
 
+# Every tool returns the same envelope, so clients can validate results structurally
+# instead of parsing prose. `coverage.overall` is the field that matters most.
+ENVELOPE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "schema": {"type": "string", "const": "revkit/1"},
+        "tool": {"type": "string"},
+        "artifact": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "size": {"type": "integer"},
+                "sha256": {"type": ["string", "null"]},
+                "kind": {"type": "string"},
+            },
+            "required": ["path", "size", "kind"],
+        },
+        "summary": {"type": "object"},
+        "observations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string"},
+                    "at": {"type": "string"},
+                    "value": {},
+                },
+                "required": ["kind", "value"],
+            },
+        },
+        "coverage": {
+            "type": "object",
+            "properties": {
+                "overall": {"type": "string", "enum": ["complete", "partial", "unknown"]},
+                "missing": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["overall", "missing"],
+        },
+        "limitations": {"type": "array", "items": {"type": "string"}},
+        "next_probes": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["schema", "tool", "artifact", "summary", "coverage",
+                 "limitations", "next_probes"],
+}
+
 _PATH = {"type": "string", "description": "Absolute or relative path to the artifact under analysis."}
 
 
@@ -159,7 +204,10 @@ def handle(msg):
     if method == "ping":
         return {"jsonrpc": "2.0", "id": mid, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": tool_defs()}}
+        tools = tool_defs()
+        for t in tools:
+            t.setdefault("outputSchema", ENVELOPE_SCHEMA)
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}
     if method == "tools/call":
         params = msg.get("params") or {}
         name = params.get("name")

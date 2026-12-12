@@ -1495,8 +1495,55 @@ def cmd_disasm(path, backend="auto", count=40, start=None):
     return env
 
 
+def to_markdown(env):
+    """Render an envelope as a compact markdown report, for pasting into issues or notes."""
+    art = env.get("artifact") or {}
+    cov = env.get("coverage") or {}
+    out = ["## %s" % env.get("tool", "revkit"), ""]
+    out.append("| field | value |")
+    out.append("| --- | --- |")
+    out.append("| file | `%s` |" % os.path.basename(art.get("path") or "-"))
+    out.append("| kind | `%s` |" % art.get("kind"))
+    out.append("| size | %s bytes |" % art.get("size"))
+    if art.get("sha256"):
+        out.append("| sha256 | `%s...` |" % art["sha256"][:16])
+    out.append("| coverage | **%s** |" % cov.get("overall"))
+    if cov.get("missing"):
+        out.append("| missing | `%s` |" % ", ".join(cov["missing"]))
+    out.append("")
+    sm = env.get("summary") or {}
+    scalars = [(k, v) for k, v in sm.items()
+               if v is None or isinstance(v, (str, int, float, bool))]
+    if scalars:
+        out.append("### summary")
+        out.append("")
+        out.append("| key | value |")
+        out.append("| --- | --- |")
+        for k, v in scalars[:20]:
+            out.append("| %s | %s |" % (k, "—" if v is None else "`%s`" % v))
+        out.append("")
+    obs = env.get("observations") or []
+    if obs:
+        out.append("### observations (%d)" % len(obs))
+        out.append("")
+        for o in obs[:12]:
+            out.append("- `%s` %s" % (o.get("kind"), str(o.get("value"))[:120]))
+        out.append("")
+    for title, key in (("limitations", "limitations"), ("next probes", "next_probes")):
+        items = env.get(key) or []
+        if items:
+            out.append("### %s" % title)
+            out.append("")
+            for x in items[:8]:
+                out.append("- %s" % ("`%s`" % x if key == "next_probes" else x))
+            out.append("")
+    return "\n".join(out)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="revkit", description="AI-native RE toolkit (stdlib only)")
+    ap.add_argument("--md", action="store_true",
+                    help="render a markdown report instead of JSON (place before the subcommand)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("hash", "triage", "pe", "elf", "report"):
         sp = sub.add_parser(name); sp.add_argument("file")
@@ -1537,7 +1584,10 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    if getattr(a, "md", False):
+        print(to_markdown(out))
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 

@@ -42,6 +42,8 @@ def main():
     assert "revkit_triage" in names and "revkit_disasm" in names and len(tools) == 7, names
     for t in tools:
         assert t["inputSchema"]["type"] == "object", t["name"]
+        assert t.get("outputSchema", {}).get("required"), t["name"]
+        assert "coverage" in t["outputSchema"]["properties"], t["name"]
     print("tools/list ok: %d tools -> %s" % (len(tools), ", ".join(names)))
 
     h = json.loads(by_id[3]["result"]["content"][0]["text"])
