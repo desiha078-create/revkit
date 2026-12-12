@@ -406,6 +406,7 @@ def parse_asar(path):
 # ---------- Mach-O ----------
 MACHO_TYPES = {1: "MH_OBJECT", 2: "MH_EXECUTE", 6: "MH_DYLIB", 8: "MH_BUNDLE", 11: "MH_KEXT_BUNDLE"}
 MACHO_CPUS = {0x0100000C: "arm64", 0x01000007: "x86_64", 12: "arm", 7: "x86"}
+MACHO_DYLIB_CMDS = {0xC: "load", 0x80000018: "weak", 0x8000001F: "reexport", 0x20: "lazy"}
 
 
 def parse_macho(path):
@@ -420,11 +421,12 @@ def parse_macho(path):
     cpu, filetype = u32(data, 4), u32(data, 12)
     ncmds, sizeofcmds = u32(data, 16), u32(data, 20)
     obs = []
-    lim, miss = [], ["symbols", "dependencies", "codesign_entitlements"]
+    lim, miss = [], ["symbols", "codesign_entitlements"]
     if magic not in (0xFEEDFACF, 0xFEEDFACE):
         lim.append("magic 0x%08X is not a little-endian Mach-O (big-endian not handled)" % magic)
         miss.append("macho_header")
     segs, off = [], 32
+    deps = []
     for _ in range(min(ncmds, 128)):
         if off + 8 > len(data):
             lim.append("load commands cut off inside the first 8 KiB")
@@ -436,12 +438,23 @@ def parse_macho(path):
             break
         if cmd == 0x19 and off + 72 <= len(data):
             segs.append(data[off + 8:off + 24].rstrip(b"\x00").decode("latin1", "replace"))
+        elif cmd in MACHO_DYLIB_CMDS and off + 24 <= len(data):
+            name_off = u32(data, off + 8)
+            p = off + name_off
+            if 0 < name_off < cmdsize and p < off + cmdsize <= len(data):
+                endb = data.find(b"\x00", p, off + cmdsize)
+                dep = data[p:endb if endb > 0 else off + cmdsize].decode("latin1", "replace")
+                deps.append({"kind": MACHO_DYLIB_CMDS[cmd], "path": dep})
         off += cmdsize
     summary = {"cpu": MACHO_CPUS.get(cpu, hex(cpu)),
                "filetype": MACHO_TYPES.get(filetype, filetype),
-               "ncmds": ncmds, "sizeofcmds": sizeofcmds, "segments": segs}
+               "ncmds": ncmds, "sizeofcmds": sizeofcmds, "segments": segs,
+               "dependencies": [d["path"] for d in deps],
+               "dependency_count": len(deps)}
     for s in segs:
         obs.append({"kind": "macho.segment", "value": s})
+    for d in deps:
+        obs.append({"kind": "macho.dependency", "value": d})
     if not segs:
         lim.append("no LC_SEGMENT_64 found: statically odd or truncated image")
     return summary, lim, miss, obs
@@ -597,26 +610,84 @@ def parse_pe(path, head):
 
 
 # ---------- ELF ----------
+def elf_dynamic(path, head, limit=48):
+    """Read DT_NEEDED entries from SHT_DYNAMIC. Relocations/notes stay declared."""
+    is64 = head[4] == 2
+    endian = "<" if head[5] == 1 else ">"
+
+    def rd(fmt, off, data):
+        return struct.unpack_from(endian + fmt, data, off)[0]
+
+    with open(path, "rb") as f:
+        data = f.read(min(os.path.getsize(path), 32 << 20))
+    if is64:
+        shoff, shentsize, shnum = rd("Q", 40, data), rd("H", 58, data), rd("H", 60, data)
+    else:
+        shoff, shentsize, shnum = rd("I", 32, data), rd("H", 46, data), rd("H", 48, data)
+    if not (shoff and shnum and shentsize):
+        return ({}, ["no section header table: cannot locate SHT_DYNAMIC"],
+                ["dynamic"], [])
+    secs = []
+    for i in range(min(shnum, 256)):
+        o = shoff + i * shentsize
+        secs.append({"type": rd("I", o + 4, data),
+                     "off": rd("Q", o + 24, data) if is64 else rd("I", o + 16, data),
+                     "size": rd("Q", o + 32, data) if is64 else rd("I", o + 20, data),
+                     "link": rd("I", o + 40, data) if is64 else rd("I", o + 24, data)})
+    dyn = next((s for s in secs if s["type"] == 6), None)   # SHT_DYNAMIC
+    if not dyn:
+        return ({}, ["no SHT_DYNAMIC section: statically linked, or stripped section headers"],
+                ["dynamic"], [])
+    stroff = secs[dyn["link"]]["off"] if 0 < dyn["link"] < len(secs) else 0
+    entsize = 16 if is64 else 8
+    needed, flags = [], []
+    for k in range(min(dyn["size"] // entsize, 512)):
+        o = dyn["off"] + k * entsize
+        if o + entsize > len(data):
+            break
+        tag = rd("q" if is64 else "i", o, data)
+        if tag == 0:                                     # DT_NULL terminates
+            break
+        val = rd("Q" if is64 else "I", o + 8 if is64 else o + 4, data)
+        if tag == 1 and stroff:                          # DT_NEEDED
+            so = stroff + val
+            end = data.find(b"\x00", so, so + 256)
+            needed.append(data[so:end if end > 0 else so + 256].decode("latin1", "replace"))
+        elif tag in (0x6FFFFFFB, 0x6FFFFFFE):            # FLAGS_1 / FLAGS
+            flags.append(hex(val))
+    if len(needed) > limit:
+        needed = needed[:limit]
+    obs = [{"kind": "elf.needed", "value": n} for n in needed]
+    summary = {"needed": needed, "needed_count": len(needed),
+               "dynamic_entries_seen": k + 1}
+    return summary, [], [], obs
+
+
 def parse_elf(path, head):
-    obs, lim, miss = [], [], ["dynamic", "relocations", "notes"]
+    obs, lim, miss = [], [], ["relocations", "notes"]
     cls = head[4]
     is64 = cls == 2
     endian = "<" if head[5] == 1 else ">"
+    # Section headers usually live at the end of the file, so parse from the whole
+    # image (bounded) rather than the 4 KiB sniff buffer.
+    with open(path, "rb") as fh:
+        data = fh.read(min(os.path.getsize(path), 16 << 20))
+
     def rd(fmt, off):
-        return struct.unpack_from(endian + fmt, head, off)[0]
+        return struct.unpack_from(endian + fmt, data, off)[0]
     e_type = rd("H", 16); e_machine = rd("H", 18)
     if is64:
         entry = rd("Q", 24); shoff = rd("Q", 40); shentsize = rd("H", 58); shnum = rd("H", 60)
     else:
         entry = rd("I", 24); shoff = rd("I", 32); shentsize = rd("H", 46); shnum = rd("H", 48)
     secs = []
-    if shoff and shnum and shentsize and shoff + shentsize * shnum <= len(head):
+    if shoff and shnum and shentsize and shoff + shentsize * shnum <= len(data):
         for i in range(shnum):
             o = shoff + i * shentsize
-            name = u32(head, o)
+            name = rd("I", o)
             secs.append({"name_off": name, "type": rd("I", o + 4),
-                         "addr": u64(head, o + 16) if is64 else rd("I", o + 12),
-                         "size": u64(head, o + 32) if is64 else rd("I", o + 20)})
+                         "addr": rd("Q", o + 16) if is64 else rd("I", o + 12),
+                         "size": rd("Q", o + 32) if is64 else rd("I", o + 20)})
     else:
         lim.append("section headers not present in first 4096 bytes or stripped")
         miss.append("section_headers")
@@ -630,8 +701,14 @@ def parse_elf(path, head):
     obs += sym_obs
     lim += sym_lim
     miss += [m for m in sym_miss if m not in miss]
-    return {"class": "ELF64" if is64 else "ELF32", "type": e_type, "machine": e_machine,
-            "entry": hex(entry), "sections_seen": len(secs)}, lim, miss, obs
+    d_sum, d_lim, d_miss, d_obs = elf_dynamic(path, head)
+    obs += d_obs
+    lim += d_lim
+    miss += [m for m in d_miss if m not in miss]
+    base = {"class": "ELF64" if is64 else "ELF32", "type": e_type, "machine": e_machine,
+            "entry": hex(entry), "sections_seen": len(secs)}
+    base.update(d_sum or {})
+    return base, lim, miss, obs
 
 
 def cmd_strings(path, minlen=6, limit=200):

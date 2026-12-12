@@ -44,12 +44,17 @@ def make_asar(path):
 
 
 def make_macho(path):
-    """Thin arm64 MH_EXECUTE with a single __TEXT segment."""
-    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 72, 0x00200085, 0)
+    """Thin arm64 MH_EXECUTE: one __TEXT segment plus one LC_LOAD_DYLIB."""
+    name = b"/usr/lib/libSystem.B.dylib\x00"
+    pad = (8 - (24 + len(name)) % 8) % 8
+    csize = 24 + len(name) + pad
+    dylib = struct.pack("<IIIIII", 0xC, csize, 24, 0, 0x10000, 0x10000) + name + b"\x00" * pad
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 2, 72 + csize, 0x00200085, 0)
     seg = struct.pack("<II16sQQQQiiII", 0x19, 72, b"__TEXT".ljust(16, b"\x00"),
                       0x100000000, 0x1000, 0, 0x1000, 7, 5, 0, 0)
     with open(path, "wb") as f:
-        f.write(hdr + seg + b"\x00" * 128)
+        f.write(hdr + seg + dylib + b"\x00" * 64)
+    return 72 + csize
 
 
 def make_wasm(path):

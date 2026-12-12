@@ -61,10 +61,13 @@ def check_macho():
     assert env["artifact"]["kind"] == "macho64", env["artifact"]["kind"]
     assert s["cpu"] == "arm64", s["cpu"]
     assert s["filetype"] == "MH_EXECUTE", s["filetype"]
-    assert s["ncmds"] == 1 and s["sizeofcmds"] == 72, s
+    assert s["ncmds"] == 2 and s["sizeofcmds"] == 128, s
     assert s["segments"] == ["__TEXT"], s["segments"]
+    assert s["dependencies"] == ["/usr/lib/libSystem.B.dylib"], s["dependencies"]
+    assert "dependencies" not in env["coverage"]["missing"], env["coverage"]["missing"]
     assert "symbols" in env["coverage"]["missing"], env["coverage"]["missing"]
-    print("macho ok: cpu=%s type=%s segments=%s" % (s["cpu"], s["filetype"], s["segments"]))
+    print("macho ok: cpu=%s type=%s segments=%s deps=%s"
+          % (s["cpu"], s["filetype"], s["segments"], s["dependencies"]))
 
 
 def check_wasm():
@@ -110,6 +113,24 @@ def check_pe_resources():
           % (s["resource_types"], s["resource_leaves"], s["signed"]))
 
 
+def check_elf():
+    """Real dynamically-linked ELF: section headers live at EOF, DT_NEEDED must be read."""
+    path = os.path.join(SAMPLES, "sample_elf")
+    if not os.path.exists(path):
+        print("elf skipped: sample_elf missing (copy /bin/true into tests/samples)")
+        return
+    env = revkit.cmd_triage(path)
+    s = env["summary"]
+    assert s["class"] == "ELF64", s["class"]
+    assert s["sections_seen"] >= 28, s["sections_seen"]
+    assert s["needed"] == ["libc.so.6"], s["needed"]
+    missing = env["coverage"]["missing"]
+    assert "dynamic" not in missing and "section_headers" not in missing, missing
+    assert "relocations" in missing, missing
+    print("elf ok: class=%s sections=%d needed=%s"
+          % (s["class"], s["sections_seen"], s["needed"]))
+
+
 def check_no_parser_stays_honest():
     """A format we do not parse must say so, not return an empty success."""
     path = os.path.join(SAMPLES, "sample.asar")
@@ -127,6 +148,7 @@ def main():
     check_wasm()
     check_wasm_truncated()
     check_pe_resources()
+    check_elf()
     check_no_parser_stays_honest()
     print("ALL FORMAT TESTS PASSED")
 
