@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Generate tiny, fully synthetic test artifacts for the format parsers.
+
+No real app is copied here: every byte is fabricated so the fixtures are
+redistributable and the expected numbers are obvious.
+"""
+import json, os, struct, zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "samples")
+
+
+def make_apk(path):
+    """Minimal APK-shaped zip: binary manifest, 2 dex, v2-style META-INF, one ABI."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("AndroidManifest.xml", b"\x03\x00\x08\x00" + b"\x00" * 60)
+        z.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 200)
+        z.writestr("classes2.dex", b"dex\n035\x00" + b"\x00" * 100)
+        z.writestr("META-INF/CERT.RSA", b"\x30\x82" + b"\x00" * 40)
+        z.writestr("META-INF/CERT.SF", b"Signature-Version: 1.0\r\n")
+        z.writestr("resources.arsc", b"\x02\x00\x0c\x00" + b"\x00" * 32)
+        z.writestr("res/layout/activity_main.xml", b"\x03\x00" + b"\x00" * 20)
+        z.writestr("lib/arm64-v8a/libfoo.so", b"\x7fELF" + b"\x00" * 60)
+
+
+def make_asar(path):
+    """Real Electron ASAR layout: [u32=4][u32 S1][u32 S2][u32 S3][json][data], S2=S1-4, S3=S2-4."""
+    header = {"files": {
+        "index.js": {"size": 12, "offset": "0"},
+        "README.md": {"size": 5, "offset": "12"},
+    }}
+    jb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    s3 = len(jb)
+    s2 = s3 + 4
+    s1 = s2 + 4
+    blob = struct.pack("<IIII", 4, s1, s2, s3) + jb
+    with open(path, "wb") as f:
+        f.write(blob)
+        f.write(b"console.log\n")
+        f.write(b"hello")
+    assert len(blob) == 8 + s1, (len(blob), 8 + s1)
+    return s3
+
+
+def make_macho(path):
+    """Thin arm64 MH_EXECUTE with a single __TEXT segment."""
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 72, 0x00200085, 0)
+    seg = struct.pack("<II16sQQQQiiII", 0x19, 72, b"__TEXT".ljust(16, b"\x00"),
+                      0x100000000, 0x1000, 0, 0x1000, 7, 5, 0, 0)
+    with open(path, "wb") as f:
+        f.write(hdr + seg + b"\x00" * 128)
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    make_apk(os.path.join(OUT, "sample.apk"))
+    n = make_asar(os.path.join(OUT, "sample.asar"))
+    make_macho(os.path.join(OUT, "sample_macho"))
+    print("samples ->", OUT)
+    print("files: sample.apk, sample.asar (json=%d bytes), sample_macho" % n)
+
+
+if __name__ == "__main__":
+    main()

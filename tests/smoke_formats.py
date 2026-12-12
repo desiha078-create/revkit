@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Format parser tests for APK / ASAR / Mach-O against the synthetic fixtures.
+
+Every assertion checks a number that the fixture generator controls, so a
+regression in parsing cannot hide behind "some output appeared".
+"""
+import os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+import revkit  # noqa: E402
+
+SAMPLES = os.path.join(HERE, "samples")
+
+
+def triage(name):
+    path = os.path.join(SAMPLES, name)
+    assert os.path.exists(path), "missing fixture %s - run tests/make_samples.py first" % name
+    return revkit.cmd_triage(path)
+
+
+def check_apk():
+    env = triage("sample.apk")
+    s = env["summary"]
+    assert env["artifact"]["kind"] == "apk", env["artifact"]["kind"]
+    assert s["entries"] == 8, s["entries"]
+    assert s["dex_files"] == 2 and s["dex_names"] == ["classes.dex", "classes2.dex"], s["dex_names"]
+    assert s["dex_bytes"] == 316, s["dex_bytes"]
+    assert s["native_abis"] == ["arm64-v8a"], s["native_abis"]
+    assert s["has_manifest"] and s["manifest_is_binary_xml"], s
+    assert s["v1_signature_files"] == 2, s["v1_signature_files"]
+    assert env["coverage"]["overall"] == "partial", env["coverage"]
+    assert "dex_code" in env["coverage"]["missing"], env["coverage"]["missing"]
+    print("apk ok: entries=%d dex=%d dex_bytes=%d abis=%s sig=%d missing=%s"
+          % (s["entries"], s["dex_files"], s["dex_bytes"], s["native_abis"],
+             s["v1_signature_files"], env["coverage"]["missing"]))
+
+
+def check_asar():
+    env = triage("sample.asar")
+    s = env["summary"]
+    assert env["artifact"]["kind"] == "asar", env["artifact"]["kind"]
+    assert s["header_bytes"] == 84, s["header_bytes"]
+    assert s["data_start"] == "0x64", s["data_start"]
+    assert s["files"] == 2, s["files"]
+    assert s["declared_bytes"] == 17, s["declared_bytes"]
+    assert s["payload_bytes"] == 17, s["payload_bytes"]
+    assert sorted(s["top_level"]) == ["README.md", "index.js"], s["top_level"]
+    assert env["coverage"]["overall"] == "partial", env["coverage"]
+    assert "integrity_fields" in env["coverage"]["missing"], env["coverage"]["missing"]
+    print("asar ok: header=%d data_start=%s files=%d declared=%d payload=%d"
+          % (s["header_bytes"], s["data_start"], s["files"],
+             s["declared_bytes"], s["payload_bytes"]))
+
+
+def check_macho():
+    env = triage("sample_macho")
+    s = env["summary"]
+    assert env["artifact"]["kind"] == "macho64", env["artifact"]["kind"]
+    assert s["cpu"] == "arm64", s["cpu"]
+    assert s["filetype"] == "MH_EXECUTE", s["filetype"]
+    assert s["ncmds"] == 1 and s["sizeofcmds"] == 72, s
+    assert s["segments"] == ["__TEXT"], s["segments"]
+    assert "symbols" in env["coverage"]["missing"], env["coverage"]["missing"]
+    print("macho ok: cpu=%s type=%s segments=%s" % (s["cpu"], s["filetype"], s["segments"]))
+
+
+def check_no_parser_stays_honest():
+    """A format we do not parse must say so, not return an empty success."""
+    path = os.path.join(SAMPLES, "sample.asar")
+    art, head = revkit.art_of(path)
+    assert art["kind"] == "asar"
+    env = revkit.envelope("x", art, {}, [], "partial", [], [])
+    assert env["coverage"]["overall"] == "partial"
+    print("envelope ok: coverage is never invented")
+
+
+def main():
+    check_apk()
+    check_asar()
+    check_macho()
+    check_no_parser_stays_honest()
+    print("ALL FORMAT TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

@@ -158,7 +158,10 @@ never swallowed, never silently empty.
 | PE resources / digital signature / relocations | not yet — declared in `coverage.missing` |
 | PE exports name table | not yet |
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
-| Mach-O / APK / WASM structure | sniffed only |
+| APK: entries, dex files, ABIs, v1 signature presence | done |
+| ASAR (Electron): nested Pickle header, file tree, sizes | done |
+| Mach-O: header, cputype/filetype, LC_SEGMENT_64 names | done |
+| WASM structure | sniffed only |
 
 Anything in the "not yet" column appears in every response that touches it. If a
 field is missing, that is a bug — please open an issue.
@@ -175,6 +178,9 @@ field is missing, that is a bug — please open an issue.
 - **M3** (done) — MCP server over stdio (`revkit_mcp.py`): six tools, `isError`
   on failure, smoke test in `tests/smoke_mcp.py`
 - **M4** (done) — `revkit/1` frozen; changes after this are additive only
+- **M5** (done) — structural parsing for APK / ASAR / Mach-O, with synthetic
+  fixtures (`tests/make_samples.py`) whose expected numbers are asserted in
+  `tests/smoke_formats.py`
 
 ---
 

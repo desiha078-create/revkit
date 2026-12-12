@@ -35,6 +35,11 @@ def kind_of(head, path):
     if head[:4] == b"\xfe\xed\xfa\xce": return "macho32"
     if head[:4] == b"\xca\xfe\xba\xbe": return "macho-fat"
     if head[:4] == b"\x00asm": return "wasm"
+    if len(head) >= 16:
+        # Electron ASAR: nested Pickle header [4][S1][S2][S3] with S2=S1-4, S3=S2-4
+        a, s1, s2, s3 = struct.unpack("<IIII", head[:16])
+        if a == 4 and s1 == s2 + 4 and s2 == s3 + 4 and 0 < s3 <= (64 << 20):
+            return "asar"
     if head[:4] == b"PK\x03\x04":
         try:
             with zipfile.ZipFile(path) as z:
@@ -204,6 +209,144 @@ def elf_symbols(path, head, limit=120):
     return syms, [], []
 
 
+# ---------- APK ----------
+def parse_apk(path):
+    """Zip-level APK inventory. Code and manifest attributes are NOT parsed (declared)."""
+    obs, lim, miss = [], [], ["manifest_attributes", "dex_code", "apk_signing_block"]
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            names = [i.filename for i in infos]
+            sizes = {i.filename: i.file_size for i in infos}
+            try:
+                mhead = z.read("AndroidManifest.xml")[:8]
+            except Exception:
+                mhead = b""
+    except Exception as exc:
+        return {}, ["zip read failed: %s" % exc], ["apk_entries"], []
+    dex = sorted(n for n in names if n.endswith(".dex") and "/" not in n)
+    abis = sorted({n.split("/")[1] for n in names
+                   if n.startswith("lib/") and n.count("/") >= 2})
+    sig = sorted(n for n in names if n.startswith("META-INF/")
+                 and n.upper().endswith((".RSA", ".DSA", ".EC", ".SF", ".MF")))
+    summary = {
+        "entries": len(names),
+        "dex_files": len(dex),
+        "dex_bytes": sum(sizes.get(n, 0) for n in dex),
+        "dex_names": dex[:8],
+        "native_abis": abis,
+        "has_manifest": "AndroidManifest.xml" in names,
+        "manifest_is_binary_xml": mhead[:4] == b"\x03\x00\x08\x00",
+        "has_resources_arsc": "resources.arsc" in names,
+        "v1_signature_files": len(sig),
+    }
+    obs.append({"kind": "apk.dex", "value": {"count": len(dex), "bytes": summary["dex_bytes"]}})
+    for abi in abis:
+        obs.append({"kind": "apk.abi", "value": abi})
+    if not summary["has_manifest"]:
+        lim.append("AndroidManifest.xml missing: not a normal APK or a split/config pack")
+        miss.append("manifest")
+    if sig:
+        obs.append({"kind": "apk.signature", "value": "v1 (META-INF) present"})
+    else:
+        lim.append("no META-INF v1 signature; v2/v3 signing block not inspected")
+    return summary, lim, miss, obs
+
+
+# ---------- ASAR (Electron) ----------
+def parse_asar(path):
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        head = f.read(16)
+    if len(head) < 16:
+        return {}, ["shorter than the 16-byte ASAR header"], ["asar_header"], []
+    a, s1, s2, s3 = struct.unpack("<IIII", head)
+    lim, miss = [], ["file_payloads", "integrity_fields", "unpacked_entries"]
+    if not (a == 4 and s1 == s2 + 4 and s2 == s3 + 4):
+        lim.append("header is not the expected nested Pickle (a=%d s1=%d s2=%d s3=%d)"
+                   % (a, s1, s2, s3))
+        miss.append("asar_header")
+    if s3 <= 0 or 16 + s3 > size:
+        return ({}, lim + ["JSON header length %d impossible in a %d-byte file" % (s3, size)],
+                miss + ["asar_json"], [])
+    with open(path, "rb") as f:
+        f.seek(16)
+        jb = f.read(s3)
+    try:
+        hdr = json.loads(jb.decode("utf-8"))
+    except Exception as exc:
+        return {}, lim + ["JSON header is not UTF-8 JSON: %s" % exc], miss + ["asar_json"], []
+
+    def walk(node):
+        count, total = 0, 0
+        for ent in (node or {}).values():
+            if isinstance(ent, dict) and "files" in ent:
+                c, t = walk(ent["files"])
+                count += c
+                total += t
+            elif isinstance(ent, dict):
+                count += 1
+                total += int(ent.get("size") or 0)
+        return count, total
+
+    count, total = walk(hdr.get("files"))
+    data_start = 16 + s3
+    payload = size - data_start
+    summary = {"header_bytes": s3, "data_start": hex(data_start),
+               "files": count, "declared_bytes": total, "payload_bytes": payload,
+               "top_level": sorted((hdr.get("files") or {}).keys())[:20]}
+    if total and payload < total:
+        lim.append("declared file bytes exceed payload: archive may be truncated")
+        miss.append("file_payloads")
+    obs = [{"kind": "asar.header", "at": "file+0x0",
+            "value": {"a": a, "s1": s1, "s2": s2, "s3": s3}}]
+    return summary, lim, miss, obs
+
+
+# ---------- Mach-O ----------
+MACHO_TYPES = {1: "MH_OBJECT", 2: "MH_EXECUTE", 6: "MH_DYLIB", 8: "MH_BUNDLE", 11: "MH_KEXT_BUNDLE"}
+MACHO_CPUS = {0x0100000C: "arm64", 0x01000007: "x86_64", 12: "arm", 7: "x86"}
+
+
+def parse_macho(path):
+    with open(path, "rb") as f:
+        data = f.read(8192)
+    if len(data) < 32:
+        return {}, ["shorter than a Mach-O header"], ["macho_header"], []
+    magic = u32(data, 0)
+    if magic == 0xCAFEBABE:
+        return ({"fat": True}, ["universal (fat) binary: slices not walked in this build"],
+                ["macho_slices"], [])
+    cpu, filetype = u32(data, 4), u32(data, 12)
+    ncmds, sizeofcmds = u32(data, 16), u32(data, 20)
+    obs = []
+    lim, miss = [], ["symbols", "dependencies", "codesign_entitlements"]
+    if magic not in (0xFEEDFACF, 0xFEEDFACE):
+        lim.append("magic 0x%08X is not a little-endian Mach-O (big-endian not handled)" % magic)
+        miss.append("macho_header")
+    segs, off = [], 32
+    for _ in range(min(ncmds, 128)):
+        if off + 8 > len(data):
+            lim.append("load commands cut off inside the first 8 KiB")
+            miss.append("load_commands")
+            break
+        cmd, cmdsize = u32(data, off), u32(data, off + 4)
+        if cmdsize < 8:
+            lim.append("invalid load command size at file+0x%X" % off)
+            break
+        if cmd == 0x19 and off + 72 <= len(data):
+            segs.append(data[off + 8:off + 24].rstrip(b"\x00").decode("latin1", "replace"))
+        off += cmdsize
+    summary = {"cpu": MACHO_CPUS.get(cpu, hex(cpu)),
+               "filetype": MACHO_TYPES.get(filetype, filetype),
+               "ncmds": ncmds, "sizeofcmds": sizeofcmds, "segments": segs}
+    for s in segs:
+        obs.append({"kind": "macho.segment", "value": s})
+    if not segs:
+        lim.append("no LC_SEGMENT_64 found: statically odd or truncated image")
+    return summary, lim, miss, obs
+
+
 # ---------- PE ----------
 def parse_pe(path, head):
     # M1 parses headers + imports. Anything still unparsed is declared, so
@@ -342,9 +485,20 @@ def cmd_triage(path):
             summary["entropy_head"] = entropy(head[:512])
         except Exception as e:
             lim.append("elf parse failed: %s" % e); miss.append("elf_headers")
+    elif art["kind"] == "apk":
+        s, l, m, o = parse_apk(path)
+        summary.update(s or {}); lim += l; miss += [x for x in m if x not in miss]
+        obs += o; summary["entropy_head"] = entropy(head[:512])
+    elif art["kind"] == "asar":
+        s, l, m, o = parse_asar(path)
+        summary.update(s or {}); lim += l; miss += [x for x in m if x not in miss]; obs += o
+    elif art["kind"] in ("macho32", "macho64", "macho-fat"):
+        s, l, m, o = parse_macho(path)
+        summary.update(s or {}); lim += l; miss += [x for x in m if x not in miss]
+        obs += o; summary["entropy_head"] = entropy(head[:512])
     else:
         summary["entropy_head"] = entropy(head[:512])
-        lim.append("no structural parser for kind=%s in M0" % art["kind"])
+        lim.append("no structural parser for kind=%s in this build" % art["kind"])
         miss.append("%s_structure" % art["kind"])
     probes = ["revkit hash FILE", "revkit strings FILE --max 500"]
     if art["kind"] == "pe": probes.append("revkit pe FILE")
