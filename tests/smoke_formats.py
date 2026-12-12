@@ -67,6 +67,8 @@ def check_macho():
     assert s["symbol_count"] == 1 and s["symbol_names"] == ["_main"], s.get("symbol_names")
     assert "dependencies" not in env["coverage"]["missing"], env["coverage"]["missing"]
     assert "symbols" not in env["coverage"]["missing"], env["coverage"]["missing"]
+    assert s.get("entitlements_present") is False, s.get("entitlements_present")
+    assert env["coverage"]["missing"] == [], env["coverage"]["missing"]
     print("macho ok: cpu=%s type=%s segs=%s deps=%s syms=%s"
           % (s["cpu"], s["filetype"], s["segments"], s["dependencies"], s.get("symbol_names")))
 
@@ -166,6 +168,21 @@ def check_apk_signed():
           % (s["present"], s["schemes"], s["block_bytes"]))
 
 
+def check_macho_signed():
+    """LC_CODE_SIGNATURE -> SuperBlob -> entitlements plist keys."""
+    env = triage("sample_macho_signed")
+    s = env["summary"]
+    assert s["ncmds"] == 4, s["ncmds"]
+    assert s["dependencies"] == ["/usr/lib/libSystem.B.dylib"], s["dependencies"]
+    assert s["symbol_names"] == ["_main"], s.get("symbol_names")
+    assert s["entitlements_present"] is True, s.get("entitlements_present")
+    keys = s.get("entitlement_keys") or []
+    assert "get-task-allow" in keys, keys
+    assert "com.apple.security.cs.allow-jit" in keys, keys
+    assert env["coverage"]["missing"] == [], env["coverage"]["missing"]
+    print("macho signed ok: ncmds=%d entitlements=%s" % (s["ncmds"], keys))
+
+
 def check_no_parser_stays_honest():
     """A format we do not parse must say so, not return an empty success."""
     path = os.path.join(SAMPLES, "sample.asar")
@@ -182,6 +199,7 @@ def main():
     check_apk_signed()
     check_asar()
     check_macho()
+    check_macho_signed()
     check_wasm()
     check_wasm_truncated()
     check_pe_resources()

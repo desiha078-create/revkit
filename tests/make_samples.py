@@ -170,6 +170,35 @@ def make_apk_signed(path):
     return len(block)
 
 
+def make_macho_signed(path):
+    """Same image plus LC_CODE_SIGNATURE -> SuperBlob -> CS_ENTITLEMENTS plist."""
+    name = b"/usr/lib/libSystem.B.dylib\x00"
+    pad = (8 - (24 + len(name)) % 8) % 8
+    csize = 24 + len(name) + pad
+    dylib = struct.pack("<IIIIII", 0xC, csize, 24, 0, 0x10000, 0x10000) + name + b"\x00" * pad
+    sizeofcmds = 72 + csize + 24 + 16
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 4, sizeofcmds, 0x00200085, 0)
+    seg = struct.pack("<II16sQQQQiiII", 0x19, 72, b"__TEXT".ljust(16, b"\x00"),
+                      0x100000000, 0x1000, 0, 0x1000, 7, 5, 0, 0)
+    load_end = 32 + sizeofcmds
+    strtab = b"\x00_main\x00"
+    symtab_cmd = struct.pack("<IIIIII", 0x2, 24, load_end + len(strtab), 1,
+                             load_end, len(strtab))
+    nlist = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0x100000F00)
+    ent = (b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+           b'<key>get-task-allow</key><true/>'
+           b'<key>com.apple.security.cs.allow-jit</key><true/>'
+           b'</dict></plist>')
+    ent_blob = struct.pack(">II", 0xFADE7171, 8 + len(ent)) + ent
+    superblob = (struct.pack(">III", 0xFADE0CC0, 12 + 8 + len(ent_blob), 1)
+                 + struct.pack(">II", 5, 20) + ent_blob)
+    dataoff = load_end + len(strtab) + 16
+    cs_cmd = struct.pack("<IIII", 0x1D, 16, dataoff, len(superblob))
+    with open(path, "wb") as f:
+        f.write(hdr + seg + dylib + symtab_cmd + cs_cmd + strtab + nlist + superblob)
+    return len(superblob)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     make_apk(os.path.join(OUT, "sample.apk"))
@@ -181,6 +210,7 @@ def main():
     na = make_apk_axml(os.path.join(OUT, "sample_axml.apk"))
     ni = make_wasm_imports(os.path.join(OUT, "sample_wasm_imports.wasm"))
     ns = make_apk_signed(os.path.join(OUT, "sample_axml_signed.apk"))
+    nm = make_macho_signed(os.path.join(OUT, "sample_macho_signed"))
     print("samples ->", OUT)
     print("files: apk(2), asar, macho, wasm(3: plain/truncated/imports) "
           "asar_json=%d wasm=%d trunc=%d axml=%d imports=%d"

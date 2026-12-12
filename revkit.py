@@ -7,7 +7,7 @@ Every command prints one JSON object with schema revkit/1:
 coverage is never silently "complete": if something was skipped or unsupported,
 it is listed in coverage.missing and limitations.
 """
-import sys, os, json, hashlib, struct, shutil, subprocess, argparse, zipfile
+import sys, os, json, hashlib, struct, shutil, subprocess, argparse, zipfile, re
 
 SCHEMA = "revkit/1"
 
@@ -626,6 +626,40 @@ MACHO_CPUS = {0x0100000C: "arm64", 0x01000007: "x86_64", 12: "arm", 7: "x86"}
 MACHO_DYLIB_CMDS = {0xC: "load", 0x80000018: "weak", 0x8000001F: "reexport", 0x20: "lazy"}
 
 
+def _macho_cs_entitlements(data, cs_off, cs_size):
+    """Walk CS_SuperBlob and pull the entitlements plist keys. Returns (present, keys, limits)."""
+    if cs_size < 12 or cs_off + cs_size > len(data):
+        return None, [], ["code signature blob lies outside the file"]
+
+    def be32(o):
+        return struct.unpack_from(">I", data, o)[0]
+
+    magic = be32(cs_off)
+    if magic != 0xFADE0CC0:
+        return None, [], ["code signature magic 0x%08X is not a SuperBlob" % magic]
+    count = be32(cs_off + 8)
+    ent_off = None
+    for i in range(min(count, 32)):
+        io = cs_off + 12 + i * 8
+        if io + 8 > cs_off + cs_size:
+            break
+        if be32(io) == 5:                       # CS_ENTITLEMENTS
+            ent_off = cs_off + be32(io + 4)
+    if ent_off is None:
+        return False, [], []
+    if ent_off + 8 > len(data):
+        return None, [], ["entitlements blob offset lies outside the file"]
+    if be32(ent_off) != 0xFADE7171:
+        return None, [], ["entitlements magic is not CSMAGIC_ENTITLEMENTS"]
+    blen = be32(ent_off + 4)
+    xml = data[ent_off + 8: ent_off + blen]
+    if not xml:
+        return None, [], ["entitlements blob is empty"]
+    keys = [m.group(1).decode("utf-8", "replace")
+            for m in re.finditer(rb"<key>([^<]{1,160})</key>", xml)]
+    return True, keys, []
+
+
 def parse_macho(path):
     with open(path, "rb") as f:
         data = f.read(min(os.path.getsize(path), 16 << 20))
@@ -645,6 +679,7 @@ def parse_macho(path):
     segs, off = [], 32
     deps = []
     symtab = None
+    cs = None
     for _ in range(min(ncmds, 128)):
         if off + 8 > len(data):
             lim.append("load commands cut off inside the first 8 KiB")
@@ -656,6 +691,8 @@ def parse_macho(path):
             break
         if cmd == 0x2 and off + 24 <= len(data):
             symtab = (u32(data, off + 8), u32(data, off + 12), u32(data, off + 16))
+        if cmd == 0x1D and off + 16 <= len(data):
+            cs = (u32(data, off + 8), u32(data, off + 12))
         if cmd == 0x19 and off + 72 <= len(data):
             segs.append(data[off + 8:off + 24].rstrip(b"\x00").decode("latin1", "replace"))
         elif cmd in MACHO_DYLIB_CMDS and off + 24 <= len(data):
@@ -693,6 +730,19 @@ def parse_macho(path):
     elif symtab is None:
         lim.append("no LC_SYMTAB: image is stripped or was linked without symbols")
         miss.append("symbol_names")
+    if cs:
+        ent_present, ent_keys, ent_lim = _macho_cs_entitlements(data, cs[0], cs[1])
+        summary["entitlements_present"] = ent_present
+        summary["entitlement_keys"] = ent_keys[:20]
+        lim += ent_lim
+        if ent_present is not None:
+            miss = [m for m in miss if m != "codesign_entitlements"]
+        if ent_keys:
+            obs.append({"kind": "macho.entitlements", "value": ent_keys[:20]})
+    else:
+        summary["entitlements_present"] = False
+        lim.append("no LC_CODE_SIGNATURE: unsigned image, or the signature was stripped")
+        miss = [m for m in miss if m != "codesign_entitlements"]
     for s in segs:
         obs.append({"kind": "macho.segment", "value": s})
     for d in deps:

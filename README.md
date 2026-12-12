@@ -162,7 +162,7 @@ never swallowed, never silently empty.
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
 | APK: entries, dex files, ABIs, v1 signature presence, **binary AXML manifest (package / version / min-max SDK / permissions)**, **v2/v3 signing block** | done |
 | ASAR (Electron): nested Pickle header, file tree, sizes | done |
-| Mach-O: header, cputype/filetype, LC_SEGMENT_64 names, **dylib dependencies**, **symbols** | done |
+| Mach-O: header, cputype/filetype, LC_SEGMENT_64 names, **dylib dependencies**, **symbols**, **code-signature entitlements** | done — `missing` is empty |
 | WASM: version, section list, custom-section names, **import module/field/kind**, **export names**, truncation detection | done |
 
 Anything in the "not yet" column appears in every response that touches it. If a
@@ -207,6 +207,11 @@ field is missing, that is a bug — please open an issue.
   descriptor skipping) and APK Signing Block detection (v2/v3 pair ids). The
   absence of a signing block is itself a finding: such an APK cannot install on
   API 30+.
+- **M13** (done) — Mach-O `LC_CODE_SIGNATURE`: walks the CS_SuperBlob index for
+  `CS_ENTITLEMENTS` and reports the plist keys. Unsigned images report
+  `entitlements_present: false` with a reason, not silence.
+  **Mach-O now also reports `coverage.missing: []`.**
+  Two of six formats (ELF, Mach-O) are fully parsed.
 
 ---
 
