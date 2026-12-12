@@ -61,13 +61,14 @@ def check_macho():
     assert env["artifact"]["kind"] == "macho64", env["artifact"]["kind"]
     assert s["cpu"] == "arm64", s["cpu"]
     assert s["filetype"] == "MH_EXECUTE", s["filetype"]
-    assert s["ncmds"] == 2 and s["sizeofcmds"] == 128, s
+    assert s["ncmds"] == 3 and s["sizeofcmds"] == 152, s
     assert s["segments"] == ["__TEXT"], s["segments"]
     assert s["dependencies"] == ["/usr/lib/libSystem.B.dylib"], s["dependencies"]
+    assert s["symbol_count"] == 1 and s["symbol_names"] == ["_main"], s.get("symbol_names")
     assert "dependencies" not in env["coverage"]["missing"], env["coverage"]["missing"]
-    assert "symbols" in env["coverage"]["missing"], env["coverage"]["missing"]
-    print("macho ok: cpu=%s type=%s segments=%s deps=%s"
-          % (s["cpu"], s["filetype"], s["segments"], s["dependencies"]))
+    assert "symbols" not in env["coverage"]["missing"], env["coverage"]["missing"]
+    print("macho ok: cpu=%s type=%s segs=%s deps=%s syms=%s"
+          % (s["cpu"], s["filetype"], s["segments"], s["dependencies"], s.get("symbol_names")))
 
 
 def check_wasm():
@@ -124,11 +125,13 @@ def check_elf():
     assert s["class"] == "ELF64", s["class"]
     assert s["sections_seen"] >= 28, s["sections_seen"]
     assert s["needed"] == ["libc.so.6"], s["needed"]
+    assert s.get("build_id") and len(s["build_id"]) == 40, s.get("build_id")
     missing = env["coverage"]["missing"]
     assert "dynamic" not in missing and "section_headers" not in missing, missing
+    assert "notes" not in missing, missing
     assert "relocations" in missing, missing
-    print("elf ok: class=%s sections=%d needed=%s"
-          % (s["class"], s["sections_seen"], s["needed"]))
+    print("elf ok: class=%s sections=%d needed=%s build_id=%s"
+          % (s["class"], s["sections_seen"], s["needed"], s["build_id"][:12]))
 
 
 def check_no_parser_stays_honest():

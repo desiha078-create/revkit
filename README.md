@@ -154,7 +154,7 @@ never swallowed, never silently empty.
 |---|---|
 | format sniffing (PE / ELF / Mach-O / ZIP / APK / ASAR / WASM) | done |
 | PE headers, sections, **import table** | done |
-| ELF headers, sections, **symbol table**, **DT_NEEDED** | done |
+| ELF headers, sections, **symbol table**, **DT_NEEDED**, **notes + build-id** | done |
 | PE resource tree: type names + leaf count | done (payloads not decoded) |
 | PE certificate table presence | done (PKCS#7 blob not validated) |
 | PE relocations | not yet — declared in `coverage.missing` |
@@ -162,7 +162,7 @@ never swallowed, never silently empty.
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
 | APK: entries, dex files, ABIs, v1 signature presence | done |
 | ASAR (Electron): nested Pickle header, file tree, sizes | done |
-| Mach-O: header, cputype/filetype, LC_SEGMENT_64 names, **dylib dependencies** | done |
+| Mach-O: header, cputype/filetype, LC_SEGMENT_64 names, **dylib dependencies**, **symbols** | done |
 | WASM: version, section list, custom-section names, truncation detection | done |
 
 Anything in the "not yet" column appears in every response that touches it. If a
@@ -191,6 +191,9 @@ field is missing, that is a bug — please open an issue.
 - **M8** (done) — Mach-O dylib dependencies (`LC_LOAD_DYLIB` and friends) and ELF
   `DT_NEEDED`. This also fixed a real bug: section headers live at end-of-file, so
   parsing them out of the 4 KiB sniff buffer silently reported them as stripped.
+- **M9** (done) — Mach-O `LC_SYMTAB` symbol names and ELF `SHT_NOTE` entries with
+  the GNU build-id surfaced as a first-class field. ELF `coverage.missing` is now
+  down to a single item: relocations.
 
 ---
 

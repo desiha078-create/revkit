@@ -44,17 +44,23 @@ def make_asar(path):
 
 
 def make_macho(path):
-    """Thin arm64 MH_EXECUTE: one __TEXT segment plus one LC_LOAD_DYLIB."""
+    """Thin arm64 MH_EXECUTE: __TEXT segment, LC_LOAD_DYLIB, and LC_SYMTAB with one symbol."""
     name = b"/usr/lib/libSystem.B.dylib\x00"
     pad = (8 - (24 + len(name)) % 8) % 8
     csize = 24 + len(name) + pad
     dylib = struct.pack("<IIIIII", 0xC, csize, 24, 0, 0x10000, 0x10000) + name + b"\x00" * pad
-    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 2, 72 + csize, 0x00200085, 0)
+    sizeofcmds = 72 + csize + 24
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 3, sizeofcmds, 0x00200085, 0)
     seg = struct.pack("<II16sQQQQiiII", 0x19, 72, b"__TEXT".ljust(16, b"\x00"),
                       0x100000000, 0x1000, 0, 0x1000, 7, 5, 0, 0)
+    load_end = 32 + sizeofcmds
+    strtab = b"\x00_main\x00"
+    symtab_cmd = struct.pack("<IIIIII", 0x2, 24, load_end + len(strtab), 1,
+                             load_end, len(strtab))
+    nlist = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0x100000F00)
     with open(path, "wb") as f:
-        f.write(hdr + seg + dylib + b"\x00" * 64)
-    return 72 + csize
+        f.write(hdr + seg + dylib + symtab_cmd + strtab + nlist + b"\x00" * 16)
+    return sizeofcmds
 
 
 def make_wasm(path):

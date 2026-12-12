@@ -411,7 +411,7 @@ MACHO_DYLIB_CMDS = {0xC: "load", 0x80000018: "weak", 0x8000001F: "reexport", 0x2
 
 def parse_macho(path):
     with open(path, "rb") as f:
-        data = f.read(8192)
+        data = f.read(min(os.path.getsize(path), 16 << 20))
     if len(data) < 32:
         return {}, ["shorter than a Mach-O header"], ["macho_header"], []
     magic = u32(data, 0)
@@ -421,12 +421,13 @@ def parse_macho(path):
     cpu, filetype = u32(data, 4), u32(data, 12)
     ncmds, sizeofcmds = u32(data, 16), u32(data, 20)
     obs = []
-    lim, miss = [], ["symbols", "codesign_entitlements"]
+    lim, miss = [], ["codesign_entitlements"]
     if magic not in (0xFEEDFACF, 0xFEEDFACE):
         lim.append("magic 0x%08X is not a little-endian Mach-O (big-endian not handled)" % magic)
         miss.append("macho_header")
     segs, off = [], 32
     deps = []
+    symtab = None
     for _ in range(min(ncmds, 128)):
         if off + 8 > len(data):
             lim.append("load commands cut off inside the first 8 KiB")
@@ -436,6 +437,8 @@ def parse_macho(path):
         if cmdsize < 8:
             lim.append("invalid load command size at file+0x%X" % off)
             break
+        if cmd == 0x2 and off + 24 <= len(data):
+            symtab = (u32(data, off + 8), u32(data, off + 12), u32(data, off + 16))
         if cmd == 0x19 and off + 72 <= len(data):
             segs.append(data[off + 8:off + 24].rstrip(b"\x00").decode("latin1", "replace"))
         elif cmd in MACHO_DYLIB_CMDS and off + 24 <= len(data):
@@ -451,6 +454,28 @@ def parse_macho(path):
                "ncmds": ncmds, "sizeofcmds": sizeofcmds, "segments": segs,
                "dependencies": [d["path"] for d in deps],
                "dependency_count": len(deps)}
+    symbols = []
+    if symtab and symtab[0] and symtab[1] and symtab[2]:
+        sym_off, nsyms, str_off = symtab
+        for k in range(min(nsyms, 64)):
+            o = sym_off + k * 16
+            if o + 16 > len(data):
+                lim.append("symbol table truncated at entry %d" % k)
+                miss.append("symbol_names")
+                break
+            strx = u32(data, o)
+            if not strx:
+                continue
+            so = str_off + strx
+            endb = data.find(b"\x00", so, so + 256)
+            nm = data[so:endb if endb > 0 else so + 256].decode("latin1", "replace")
+            symbols.append({"name": nm, "type": hex(data[o + 4]), "value": hex(u64(data, o + 8))})
+        summary["symbol_count"] = nsyms
+        summary["symbol_names"] = [s["name"] for s in symbols[:24]]
+        obs += [{"kind": "macho.symbol", "value": s} for s in symbols]
+    elif symtab is None:
+        lim.append("no LC_SYMTAB: image is stripped or was linked without symbols")
+        miss.append("symbol_names")
     for s in segs:
         obs.append({"kind": "macho.segment", "value": s})
     for d in deps:
@@ -663,8 +688,46 @@ def elf_dynamic(path, head, limit=48):
     return summary, [], [], obs
 
 
+def elf_notes(path, head, limit=8):
+    """Read SHT_NOTE entries. The GNU build-id is surfaced separately when present."""
+    is64 = head[4] == 2
+    endian = "<" if head[5] == 1 else ">"
+
+    def rd(fmt, off):
+        return struct.unpack_from(endian + fmt, data, off)[0]
+
+    with open(path, "rb") as f:
+        data = f.read(min(os.path.getsize(path), 32 << 20))
+    if is64:
+        shoff, shentsize, shnum = rd("Q", 40), rd("H", 58), rd("H", 60)
+    else:
+        shoff, shentsize, shnum = rd("I", 32), rd("H", 46), rd("H", 48)
+    if not (shoff and shnum and shentsize):
+        return {}, ["no section header table: cannot locate SHT_NOTE"], ["notes"], []
+    notes = []
+    for i in range(min(shnum, 256)):
+        o = shoff + i * shentsize
+        if rd("I", o + 4) != 7:          # SHT_NOTE
+            continue
+        soff = rd("Q", o + 24) if is64 else rd("I", o + 16)
+        ssize = rd("Q", o + 32) if is64 else rd("I", o + 20)
+        p, end = soff, min(soff + ssize, len(data))
+        while p + 12 <= end and len(notes) < limit:
+            nsz, dsz, ntype = rd("I", p), rd("I", p + 4), rd("I", p + 8)
+            nstart = p + 12
+            name = data[nstart:nstart + nsz].rstrip(b"\x00").decode("latin1", "replace")
+            dstart = nstart + ((nsz + 3) & ~3)
+            desc = data[dstart:dstart + dsz]
+            notes.append({"name": name, "type": ntype, "desc_hex": desc[:32].hex()})
+            p = dstart + ((dsz + 3) & ~3)
+    build_id = next((n["desc_hex"] for n in notes if n["name"] == "GNU" and n["type"] == 3), None)
+    obs = [{"kind": "elf.note", "value": n} for n in notes]
+    return ({"notes": len(notes), "note_entries": notes, "build_id": build_id},
+            [], [], obs)
+
+
 def parse_elf(path, head):
-    obs, lim, miss = [], [], ["relocations", "notes"]
+    obs, lim, miss = [], [], ["relocations"]
     cls = head[4]
     is64 = cls == 2
     endian = "<" if head[5] == 1 else ">"
@@ -705,9 +768,14 @@ def parse_elf(path, head):
     obs += d_obs
     lim += d_lim
     miss += [m for m in d_miss if m not in miss]
+    n_sum, n_lim, n_miss, n_obs = elf_notes(path, head)
+    obs += n_obs
+    lim += n_lim
+    miss += [m for m in n_miss if m not in miss]
     base = {"class": "ELF64" if is64 else "ELF32", "type": e_type, "machine": e_machine,
             "entry": hex(entry), "sections_seen": len(secs)}
     base.update(d_sum or {})
+    base.update(n_sum or {})
     return base, lim, miss, obs
 
 
