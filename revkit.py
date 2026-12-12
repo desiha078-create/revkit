@@ -230,6 +230,62 @@ def _leb128(data, off):
     return None, off
 
 
+def _wasm_skip_desc(data, p, kind):
+    """Advance past an import descriptor. Returns None when it cannot be sized safely."""
+    if kind == 0:
+        _, p = _leb128(data, p)
+        return p
+    if kind == 1:                                    # table: reftype + limits
+        p += 1
+        flags = data[p]
+        p += 1
+        _, p = _leb128(data, p)
+        if flags & 1:
+            _, p = _leb128(data, p)
+        return p
+    if kind == 2:                                    # memory: limits
+        flags = data[p]
+        p += 1
+        _, p = _leb128(data, p)
+        if flags & 1:
+            _, p = _leb128(data, p)
+        return p
+    if kind == 3:                                    # global: valtype + mut
+        return p + 2
+    return None
+
+
+def _wasm_imports(data, off, end, limit=64):
+    """Import section: count, entries (module/field/kind) and a kind histogram."""
+    count, p = _leb128(data, off)
+    if count is None:
+        return None, [], {}
+    entries, kinds = [], {}
+    for _ in range(min(count, limit)):
+        mlen, p = _leb128(data, p)
+        if mlen is None or p + mlen > end:
+            break
+        mod = data[p:p + mlen].decode("utf-8", "replace")
+        p += mlen
+        flen, p = _leb128(data, p)
+        if flen is None or p + flen > end:
+            break
+        fld = data[p:p + flen].decode("utf-8", "replace")
+        p += flen
+        if p >= end:
+            break
+        kind = data[p]
+        p += 1
+        kn = {0: "func", 1: "table", 2: "memory", 3: "global"}.get(kind, "kind_%d" % kind)
+        kinds[kn] = kinds.get(kn, 0) + 1
+        entries.append({"module": mod, "field": fld, "kind": kn})
+        p2 = _wasm_skip_desc(data, p, kind)
+        if p2 is None or p2 <= p or p2 > end:
+            break
+        p = p2
+    return count, entries, kinds
+
+
 def _wasm_exports(data, off, end, limit=64):
     """Export section: count + names. Returns (count, names); names may be a prefix."""
     count, p = _leb128(data, off)
@@ -286,6 +342,8 @@ def parse_wasm(path):
             nlen, nstart = _leb128(data, noff)
             if nlen and nstart + nlen <= len(data):
                 entry["name"] = "custom:" + data[nstart:nstart + nlen].decode("utf-8", "replace")
+        if sid == 2 and imp is None:
+            imp = (noff, noff + ssize)
         if sid == 7 and exp is None:
             exp = (noff, noff + ssize)
         sections.append(entry)
@@ -295,11 +353,19 @@ def parse_wasm(path):
         exp_count, exp_names = _wasm_exports(data, exp[0], exp[1])
         if exp_count is not None:
             miss = [m for m in miss if m != "export_entries"]
+    imp_count, imp_entries, imp_kinds = None, [], {}
+    if imp:
+        imp_count, imp_entries, imp_kinds = _wasm_imports(data, imp[0], imp[1])
+        if imp_count is not None:
+            miss = [m for m in miss if m != "import_entries"]
     summary = {"version": version, "bytes_read": len(data), "file_size": size,
                "sections": len(sections),
                "section_names": [s["name"] for s in sections],
                "export_count": exp_count,
                "export_names": exp_names[:16],
+               "import_count": imp_count,
+               "import_modules": sorted({e["module"] for e in imp_entries})[:16],
+               "import_kinds": imp_kinds,
                "truncated": truncated}
     for s in sections:
         obs.append({"kind": "wasm.section", "at": s["at"],
@@ -380,6 +446,53 @@ def _axml_elements(data):
     return strings, elems
 
 
+APK_SIG_MAGIC = b"APK Sig Block 42"
+APK_SIG_IDS = {0x7109871A: "v2", 0xF05368C0: "v3", 0x1B93AD61: "v3.1"}
+
+
+def apk_signing_block(path, size):
+    """Detect the APK Signing Block that sits just before the central directory."""
+    if size < 64:
+        return {"present": False, "schemes": []}, ["file too small for a signing block"], []
+    with open(path, "rb") as f:
+        f.seek(max(0, size - 65557))
+        tail = f.read()
+    eocd = tail.rfind(b"PK\x05\x06")
+    if eocd < 0:
+        return {"present": False, "schemes": []}, ["no EOCD record: not a well-formed zip"], []
+    cd_off = u32(tail, eocd + 16)
+    if cd_off < 32 or cd_off > size:
+        return {"present": False, "schemes": []}, ["central directory offset is out of range"], []
+    with open(path, "rb") as f:
+        f.seek(cd_off - 24)
+        pre = f.read(24)
+    if len(pre) < 24 or pre[8:24] != APK_SIG_MAGIC:
+        return ({"present": False, "schemes": [],
+                 "note": "no v2/v3 signing block; v1-only or unsigned"},
+                ["APK Signing Block absent: this APK cannot be installed on API 30+ without it"],
+                [])
+    block_size = struct.unpack("<Q", pre[:8])[0]
+    ids = []
+    start = cd_off - 8 - block_size
+    if 0 <= start < cd_off:
+        with open(path, "rb") as f:
+            f.seek(start)
+            blk = f.read(min(block_size + 8, 1 << 20))
+        p = 8
+        limit = len(blk) - 24          # exclude the trailing size + magic
+        while p + 12 <= limit and len(ids) < 16:
+            plen = struct.unpack_from("<Q", blk, p)[0]
+            pid = struct.unpack_from("<I", blk, p + 8)[0]
+            ids.append(APK_SIG_IDS.get(pid, "id_%08x" % pid))
+            if plen == 0:
+                break
+            p += 8 + plen
+    obs = [{"kind": "apk.signing_block", "at": "file+0x%X" % cd_off,
+            "value": {"bytes": block_size + 8, "pairs": ids}}]
+    return ({"present": True, "block_bytes": block_size + 8, "schemes": ids},
+            [], obs)
+
+
 # ---------- APK ----------
 def parse_apk(path):
     """Zip-level APK inventory. Code and manifest attributes are NOT parsed (declared)."""
@@ -442,6 +555,11 @@ def parse_apk(path):
             lim.append("AXML parsed but no <manifest> element found")
         obs.append({"kind": "apk.manifest", "value": {
             "package": summary.get("package"), "permissions": len(perms)}})
+    sig_sum, sig_lim, sig_obs = apk_signing_block(path, os.path.getsize(path))
+    summary.update(sig_sum or {})
+    lim += sig_lim
+    obs += sig_obs
+    miss = [x for x in miss if x != "apk_signing_block"]
     if not summary["has_manifest"]:
         lim.append("AndroidManifest.xml missing: not a normal APK or a split/config pack")
         miss.append("manifest")

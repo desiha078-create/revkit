@@ -147,10 +147,23 @@ def check_apk_axml():
     assert s["version_name"] == "1.0", s.get("version_name")
     assert s["min_sdk"] == 21 and s["target_sdk"] == 33, (s.get("min_sdk"), s.get("target_sdk"))
     assert s["permissions"] == ["android.permission.INTERNET"], s.get("permissions")
+    assert s["present"] is False, s.get("present")
     assert "manifest_attributes" not in env["coverage"]["missing"], env["coverage"]["missing"]
+    assert "apk_signing_block" not in env["coverage"]["missing"], env["coverage"]["missing"]
     print("apk axml ok: pkg=%s ver=%s sdk=%s-%s perms=%s"
           % (s["package"], s["version_name"], s["min_sdk"], s["target_sdk"],
              s["permissions"]))
+
+
+def check_apk_signed():
+    """v2 APK Signing Block detection."""
+    env = triage("sample_axml_signed.apk")
+    s = env["summary"]
+    assert s["present"] is True, s.get("present")
+    assert s["schemes"] == ["v2"], s.get("schemes")
+    assert s["block_bytes"] == 52, s.get("block_bytes")
+    print("apk signing ok: present=%s schemes=%s bytes=%d"
+          % (s["present"], s["schemes"], s["block_bytes"]))
 
 
 def check_no_parser_stays_honest():
@@ -166,6 +179,7 @@ def check_no_parser_stays_honest():
 def main():
     check_apk()
     check_apk_axml()
+    check_apk_signed()
     check_asar()
     check_macho()
     check_wasm()

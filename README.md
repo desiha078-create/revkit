@@ -160,10 +160,10 @@ never swallowed, never silently empty.
 | PE base relocations: block count + type distribution | done |
 | PE exports name table | not yet |
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
-| APK: entries, dex files, ABIs, v1 signature presence, **binary AXML manifest (package / version / min-max SDK / permissions)** | done |
+| APK: entries, dex files, ABIs, v1 signature presence, **binary AXML manifest (package / version / min-max SDK / permissions)**, **v2/v3 signing block** | done |
 | ASAR (Electron): nested Pickle header, file tree, sizes | done |
 | Mach-O: header, cputype/filetype, LC_SEGMENT_64 names, **dylib dependencies**, **symbols** | done |
-| WASM: version, section list, custom-section names, truncation detection | done |
+| WASM: version, section list, custom-section names, **import module/field/kind**, **export names**, truncation detection | done |
 
 Anything in the "not yet" column appears in every response that touches it. If a
 field is missing, that is a bug — please open an issue.
@@ -203,6 +203,10 @@ field is missing, that is a bug — please open an issue.
   elements + typed attributes), yielding package name, versionName/versionCode,
   minSdk/targetSdk and the permission list. A malformed manifest is reported as
   `manifest_attributes` still missing rather than as an empty success.
+- **M12** (done) — WASM import entries (module / field / kind, with per-kind
+  descriptor skipping) and APK Signing Block detection (v2/v3 pair ids). The
+  absence of a signing block is itself a finding: such an APK cannot install on
+  API 30+.
 
 ---
 

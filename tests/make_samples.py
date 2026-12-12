@@ -136,6 +136,40 @@ def make_apk_axml(path):
     return len(axml)
 
 
+def make_wasm_imports(path):
+    """Module importing one function from 'env' and exporting one of its own."""
+    b = bytes([
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,                             # type
+        0x02, 0x0B, 0x01, 0x03, 0x65, 0x6E, 0x76, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,  # import env.add
+        0x03, 0x02, 0x01, 0x00,                                        # function
+        0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,                      # export "f"
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,                            # code
+    ])
+    with open(path, "wb") as f:
+        f.write(b)
+    return len(b)
+
+
+def make_apk_signed(path):
+    """Same APK, but with a synthetic APK Signing Block carrying a v2 pair id."""
+    make_apk_axml(path)
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    eocd = data.rfind(b"PK\x05\x06")
+    cd_off = struct.unpack_from("<I", data, eocd + 16)[0]
+    value = b"\x00" * 8
+    pair = struct.pack("<Q", 4 + len(value)) + struct.pack("<I", 0x7109871A) + value
+    total = 8 + len(pair) + 8 + 16
+    block = (struct.pack("<Q", total - 8) + pair
+             + struct.pack("<Q", total - 8) + b"APK Sig Block 42")
+    new = data[:cd_off] + block + data[cd_off:]
+    struct.pack_into("<I", new, eocd + len(block) + 16, cd_off + len(block))
+    with open(path, "wb") as f:
+        f.write(new)
+    return len(block)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     make_apk(os.path.join(OUT, "sample.apk"))
@@ -145,10 +179,12 @@ def main():
     nk = make_wasm_truncated(os.path.join(OUT, "sample.wasm"),
                              os.path.join(OUT, "sample_wasm_truncated"))
     na = make_apk_axml(os.path.join(OUT, "sample_axml.apk"))
+    ni = make_wasm_imports(os.path.join(OUT, "sample_wasm_imports.wasm"))
+    ns = make_apk_signed(os.path.join(OUT, "sample_axml_signed.apk"))
     print("samples ->", OUT)
-    print("files: sample.apk, sample.asar (json=%d), sample_macho, "
-          "sample.wasm (%d), sample_wasm_truncated (%d), sample_axml.apk (axml=%d)"
-          % (n, nw, nk, na))
+    print("files: apk(2), asar, macho, wasm(3: plain/truncated/imports) "
+          "asar_json=%d wasm=%d trunc=%d axml=%d imports=%d"
+          % (n, nw, nk, na, ni))
 
 
 if __name__ == "__main__":
