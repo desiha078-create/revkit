@@ -67,6 +67,30 @@ def check_macho():
     print("macho ok: cpu=%s type=%s segments=%s" % (s["cpu"], s["filetype"], s["segments"]))
 
 
+def check_wasm():
+    env = triage("sample.wasm")
+    s = env["summary"]
+    assert env["artifact"]["kind"] == "wasm", env["artifact"]["kind"]
+    assert s["version"] == 1, s["version"]
+    assert s["sections"] == 5, s["section_names"]
+    assert s["section_names"] == ["type", "function", "export", "code", "custom:name"], s["section_names"]
+    assert s["truncated"] is False, s["truncated"]
+    assert s["file_size"] == 38, s["file_size"]
+    assert "code_bodies" in env["coverage"]["missing"], env["coverage"]["missing"]
+    print("wasm ok: version=%d sections=%d names=%s"
+          % (s["version"], s["sections"], s["section_names"]))
+
+
+def check_wasm_truncated():
+    """A cut-off module must be reported as truncated, not silently accepted."""
+    env = triage("sample_wasm_truncated")
+    s = env["summary"]
+    assert s["truncated"] is True, s
+    assert "wasm_section_payloads" in env["coverage"]["missing"], env["coverage"]["missing"]
+    assert any("declares" in x and "remain" in x for x in env["limitations"]), env["limitations"]
+    print("wasm truncated ok: sections=%d truncated=%s" % (s["sections"], s["truncated"]))
+
+
 def check_no_parser_stays_honest():
     """A format we do not parse must say so, not return an empty success."""
     path = os.path.join(SAMPLES, "sample.asar")
@@ -81,6 +105,8 @@ def main():
     check_apk()
     check_asar()
     check_macho()
+    check_wasm()
+    check_wasm_truncated()
     check_no_parser_stays_honest()
     print("ALL FORMAT TESTS PASSED")
 

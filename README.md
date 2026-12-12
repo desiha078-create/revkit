@@ -161,7 +161,7 @@ never swallowed, never silently empty.
 | APK: entries, dex files, ABIs, v1 signature presence | done |
 | ASAR (Electron): nested Pickle header, file tree, sizes | done |
 | Mach-O: header, cputype/filetype, LC_SEGMENT_64 names | done |
-| WASM structure | sniffed only |
+| WASM: version, section list, custom-section names, truncation detection | done |
 
 Anything in the "not yet" column appears in every response that touches it. If a
 field is missing, that is a bug — please open an issue.
@@ -181,6 +181,8 @@ field is missing, that is a bug — please open an issue.
 - **M5** (done) — structural parsing for APK / ASAR / Mach-O, with synthetic
   fixtures (`tests/make_samples.py`) whose expected numbers are asserted in
   `tests/smoke_formats.py`
+- **M6** (done) — WASM section inventory, including a truncated-module fixture
+  that must be reported as `truncated: true` rather than parsed silently
 
 ---
 

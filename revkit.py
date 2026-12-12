@@ -209,6 +209,75 @@ def elf_symbols(path, head, limit=120):
     return syms, [], []
 
 
+# ---------- WASM ----------
+WASM_SECTIONS = {0: "custom", 1: "type", 2: "import", 3: "function", 4: "table",
+                 5: "memory", 6: "global", 7: "export", 8: "start", 9: "element",
+                 10: "code", 11: "data", 12: "datacount"}
+
+
+def _leb128(data, off):
+    """Unsigned LEB128. Returns (value, next_offset) or (None, off) if malformed."""
+    result, shift = 0, 0
+    while off < len(data):
+        b = data[off]
+        off += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return result, off
+        shift += 7
+        if shift > 28:
+            break
+    return None, off
+
+
+def parse_wasm(path):
+    """Section-level WASM inventory. Types, imports and code bodies are NOT decoded (declared)."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        data = f.read(min(size, 8 << 20))
+    if len(data) < 8 or data[:4] != b"\x00asm":
+        return {}, ["missing WASM magic (\\0asm)"], ["wasm_header"], []
+    version = u32(data, 4)
+    obs, lim, miss = [], [], ["import_entries", "export_entries", "type_signatures", "code_bodies"]
+    if version != 1:
+        lim.append("unexpected binary version %d (spec version is 1)" % version)
+        miss.append("wasm_version")
+    sections, off, truncated = [], 8, False
+    while off < len(data):
+        sid = data[off]
+        ssize, noff = _leb128(data, off + 1)
+        if ssize is None:
+            lim.append("malformed LEB128 section size at file+0x%X" % off)
+            miss.append("wasm_sections")
+            break
+        name = WASM_SECTIONS.get(sid, "unknown(%d)" % sid)
+        entry = {"id": sid, "name": name, "size": ssize, "at": hex(off)}
+        if noff + ssize > len(data):
+            entry["truncated"] = True
+            truncated = True
+            sections.append(entry)
+            lim.append("section %r declares %d bytes but only %d remain"
+                       % (name, ssize, len(data) - noff))
+            miss.append("wasm_section_payloads")
+            break
+        if sid == 0:
+            nlen, nstart = _leb128(data, noff)
+            if nlen and nstart + nlen <= len(data):
+                entry["name"] = "custom:" + data[nstart:nstart + nlen].decode("utf-8", "replace")
+        sections.append(entry)
+        off = noff + ssize
+    summary = {"version": version, "bytes_read": len(data), "file_size": size,
+               "sections": len(sections),
+               "section_names": [s["name"] for s in sections],
+               "truncated": truncated}
+    for s in sections:
+        obs.append({"kind": "wasm.section", "at": s["at"],
+                    "value": {"id": s["id"], "name": s["name"], "size": s["size"]}})
+    if not sections:
+        lim.append("no sections after the header (empty module)")
+    return summary, lim, miss, obs
+
+
 # ---------- APK ----------
 def parse_apk(path):
     """Zip-level APK inventory. Code and manifest attributes are NOT parsed (declared)."""
@@ -485,6 +554,10 @@ def cmd_triage(path):
             summary["entropy_head"] = entropy(head[:512])
         except Exception as e:
             lim.append("elf parse failed: %s" % e); miss.append("elf_headers")
+    elif art["kind"] == "wasm":
+        s, l, m, o = parse_wasm(path)
+        summary.update(s or {}); lim += l; miss += [x for x in m if x not in miss]
+        obs += o; summary["entropy_head"] = entropy(head[:512])
     elif art["kind"] == "apk":
         s, l, m, o = parse_apk(path)
         summary.update(s or {}); lim += l; miss += [x for x in m if x not in miss]

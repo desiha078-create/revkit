@@ -52,13 +52,41 @@ def make_macho(path):
         f.write(hdr + seg + b"\x00" * 128)
 
 
+def make_wasm(path):
+    """Tiny module: type + function + export + code + a custom 'name' section."""
+    b = bytes([
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,       # magic + version 1
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,                   # type: [] -> []
+        0x03, 0x02, 0x01, 0x00,                             # function: 1 func of type 0
+        0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,             # export "f" func 0
+        0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,                   # code: 1 body, 0 locals, end
+        0x00, 0x05, 0x04, 0x6E, 0x61, 0x6D, 0x65,             # custom section "name"
+    ])
+    with open(path, "wb") as f:
+        f.write(b)
+    return len(b)
+
+
+def make_wasm_truncated(src, dst, keep=27):
+    """Cut inside the code section so its declared size no longer fits."""
+    with open(src, "rb") as f:
+        b = f.read()
+    with open(dst, "wb") as f:
+        f.write(b[:keep])
+    return keep
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     make_apk(os.path.join(OUT, "sample.apk"))
     n = make_asar(os.path.join(OUT, "sample.asar"))
     make_macho(os.path.join(OUT, "sample_macho"))
+    nw = make_wasm(os.path.join(OUT, "sample.wasm"))
+    nk = make_wasm_truncated(os.path.join(OUT, "sample.wasm"),
+                             os.path.join(OUT, "sample_wasm_truncated"))
     print("samples ->", OUT)
-    print("files: sample.apk, sample.asar (json=%d bytes), sample_macho" % n)
+    print("files: sample.apk, sample.asar (json=%d), sample_macho, "
+          "sample.wasm (%d), sample_wasm_truncated (%d)" % (n, nw, nk))
 
 
 if __name__ == "__main__":
