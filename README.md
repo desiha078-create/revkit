@@ -1,5 +1,7 @@
 # revkit
 
+![revkit](docs/preview.png)
+
 **A reverse-engineering toolkit built for AI agents, not for humans.**
 
 One file. Zero dependencies. Every command returns the same JSON envelope.
