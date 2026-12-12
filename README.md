@@ -88,6 +88,35 @@ That second line is the point: on a clean machine there is no `rizin`, no
 
 ---
 
+## Use it as an MCP server
+
+`revkit_mcp.py` speaks MCP over stdio (newline-delimited JSON-RPC 2.0), so any
+MCP-capable host can mount revkit as tools. Add to your client config
+(Claude Desktop / Cursor / any MCP host):
+
+```
+{ "mcpServers": { "revkit": { "command": "python", "args": ["C:/path/to/revkit/revkit_mcp.py"] } } }
+```
+
+Six tools are exposed: `revkit_detect`, `revkit_hash`, `revkit_triage`,
+`revkit_strings`, `revkit_pe`, `revkit_elf`. Every `inputSchema` mirrors the CLI,
+and every result keeps `coverage.missing` — so an agent can see which parts of the
+artifact are still unknown, and call the next tool with a reason.
+
+Smoke test drives the server exactly like a client:
+
+```bash
+python tests/smoke_mcp.py
+# initialize ok / tools/list ok: 6 tools / revkit_hash ok
+# revkit_triage ok: 48 DLLs, coverage=partial / error path ok: isError=True
+# ALL MCP SMOKE TESTS PASSED
+```
+
+Errors are returned as `isError: true` with the message in `content[0].text` —
+never swallowed, never silently empty.
+
+---
+
 ## Output contract (`revkit/1`)
 
 | field | meaning |
@@ -125,9 +154,9 @@ field is missing, that is a bug — please open an issue.
 - **M1** (done) — PE import table, ELF symbol table
 - **M2** — optional backend matrix: use `objdump` / `rizin` / `ghidra headless`
   when present, degrade explicitly when absent
-- **M3** — MCP server over stdio, so every subcommand becomes an agent tool with
-  an `inputSchema` generated from the same contract
-- **M4** — freeze `revkit/1`, tag `v0.1.0`
+- **M3** (done) — MCP server over stdio (`revkit_mcp.py`): six tools, `isError`
+  on failure, smoke test in `tests/smoke_mcp.py`
+- **M4** — freeze `revkit/1`, tag `v1.0.0`; changes after that are additive only
 
 ---
 
