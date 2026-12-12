@@ -154,10 +154,10 @@ never swallowed, never silently empty.
 |---|---|
 | format sniffing (PE / ELF / Mach-O / ZIP / APK / ASAR / WASM) | done |
 | PE headers, sections, **import table** | done |
-| ELF headers, sections, **symbol table**, **DT_NEEDED**, **notes + build-id** | done |
+| ELF headers, sections, **symbol table**, **DT_NEEDED**, **notes + build-id**, **relocations** | done — `missing` is empty |
 | PE resource tree: type names + leaf count | done (payloads not decoded) |
 | PE certificate table presence | done (PKCS#7 blob not validated) |
-| PE relocations | not yet — declared in `coverage.missing` |
+| PE base relocations: block count + type distribution | done |
 | PE exports name table | not yet |
 | disassembly via rizin / r2 / objdump | done — or explicitly reported as not attempted |
 | APK: entries, dex files, ABIs, v1 signature presence | done |
@@ -194,6 +194,11 @@ field is missing, that is a bug — please open an issue.
 - **M9** (done) — Mach-O `LC_SYMTAB` symbol names and ELF `SHT_NOTE` entries with
   the GNU build-id surfaced as a first-class field. ELF `coverage.missing` is now
   down to a single item: relocations.
+- **M10** (done) — relocation **type distributions** for PE (`IMAGE_BASE_RELOCATION`)
+  and ELF (`SHT_RELA`/`SHT_REL`, x86_64 + aarch64 tables). Deliberately a histogram,
+  not a per-fixup dump: the useful question is "is this PIE, and what relocation
+  shapes does it use", not the address of fixup #4,812.
+  **ELF now reports `coverage.missing: []`** — a fully parsed format.
 
 ---
 

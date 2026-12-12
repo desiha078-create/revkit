@@ -578,10 +578,54 @@ def pe_signature(path):
     return summary, lim, ["signature_pkcs7"], obs
 
 
+# ---------- PE base relocations ----------
+PE_RELOC_TYPES = {0: "ABSOLUTE", 1: "HIGH", 2: "LOW", 3: "HIGHLOW",
+                  4: "HIGHADJ", 5: "MIPS_JMPADDR", 10: "DIR64"}
+
+
+def pe_relocations(path):
+    """Type distribution of IMAGE_BASE_RELOCATION entries. Individual fixups are not listed."""
+    meta = _pe_meta(path)
+    if not meta:
+        return {}, ["pe headers unreadable"], ["relocations"], []
+    opt, secs = meta["opt"], meta["secs"]
+    rva, size = u32(opt, meta["dd"] + 40), u32(opt, meta["dd"] + 44)
+    if not rva or not size:
+        return ({"relocation_blocks": 0, "relocation_entries": 0, "relocation_types": {}},
+                ["no base relocation directory: fixed-address image, or relocs were stripped"],
+                [], [])
+    base = _rva2off(secs, rva)
+    if base is None:
+        return {}, ["relocation directory RVA is not mapped"], ["relocations"], []
+    with open(path, "rb") as f:
+        data = f.read()
+    counts, blocks, entries = {}, 0, 0
+    p, end = base, min(base + size, len(data))
+    while p + 8 <= end and blocks < 4096:
+        bsz = u32(data, p + 4)
+        if bsz < 8:
+            break
+        for k in range(min((bsz - 8) // 2, 16384)):
+            eo = p + 8 + k * 2
+            if eo + 2 > end:
+                break
+            t = u16(data, eo) >> 12
+            name = PE_RELOC_TYPES.get(t, "type_%d" % t)
+            counts[name] = counts.get(name, 0) + 1
+            entries += 1
+        blocks += 1
+        p += bsz
+    obs = [{"kind": "pe.relocation_type", "value": {"type": k, "count": v}}
+           for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:12]]
+    summary = {"relocation_blocks": blocks, "relocation_entries": entries,
+               "relocation_types": counts}
+    return summary, [], [], obs
+
+
 # ---------- PE ----------
 def parse_pe(path, head):
-    # M7 parses resources and the certificate table; relocations are still declared.
-    obs, lim, miss = [], [], ["relocations"]
+    # M7-M10 parse imports, resources, signature and relocations; nothing left to declare here.
+    obs, lim, miss = [], [], []
     fsize = os.path.getsize(path)
     if head[:2] != b"MZ":
         return None, ["not MZ"], ["pe"]
@@ -623,14 +667,16 @@ def parse_pe(path, head):
     miss += [m for m in imp_miss if m not in miss]
     r_sum, r_lim, r_miss, r_obs = pe_resources(path)
     s_sum, s_lim, s_miss, s_obs = pe_signature(path)
-    obs += r_obs + s_obs
-    lim += r_lim + s_lim
-    miss += [m for m in (r_miss + s_miss) if m not in miss]
+    rel_sum, rel_lim, rel_miss, rel_obs = pe_relocations(path)
+    obs += r_obs + s_obs + rel_obs
+    lim += r_lim + s_lim + rel_lim
+    miss += [m for m in (r_miss + s_miss + rel_miss) if m not in miss]
     summary = {"machine": hex(machine), "pe32plus": pe32p, "image_base": hex(image_base),
                "entry_rva": hex(entry), "sections": len(secs),
                "section_names": [s["name"] for s in secs]}
     summary.update(r_sum or {})
     summary.update(s_sum or {})
+    summary.update(rel_sum or {})
     return summary, lim, miss, obs
 
 
@@ -726,8 +772,70 @@ def elf_notes(path, head, limit=8):
             [], [], obs)
 
 
+ELF_RELOC_X86_64 = {0: "NONE", 1: "64", 2: "PC32", 3: "GOT32", 4: "PLT32", 5: "COPY",
+                    6: "GLOB_DAT", 7: "JUMP_SLOT", 8: "RELATIVE", 9: "GOTPCREL", 10: "32",
+                    11: "32S", 16: "DTPMOD64", 17: "DTPOFF64", 18: "TPOFF64", 19: "TLSGD",
+                    20: "TLSLD", 24: "PC64", 32: "SIZE32", 33: "SIZE64", 37: "IRELATIVE"}
+ELF_RELOC_AARCH64 = {0: "NONE", 257: "ABS64", 258: "ABS32", 259: "ABS16", 260: "PREL64",
+                     261: "PREL32", 1024: "COPY", 1025: "GLOB_DAT", 1026: "JUMP_SLOT",
+                     1027: "RELATIVE", 1028: "TLS_DTPREL64", 1029: "TLS_DTPMOD64",
+                     1030: "TLS_TPREL64", 1031: "TLSDESC", 1032: "IRELATIVE"}
+
+
+def elf_relocations(path, head):
+    """Type distribution of SHT_RELA / SHT_REL entries. Individual fixups are not listed."""
+    is64 = head[4] == 2
+    endian = "<" if head[5] == 1 else ">"
+
+    def rd(fmt, off):
+        return struct.unpack_from(endian + fmt, data, off)[0]
+
+    with open(path, "rb") as f:
+        data = f.read(min(os.path.getsize(path), 32 << 20))
+    machine = rd("H", 18)
+    table = ELF_RELOC_X86_64 if machine == 62 else (
+        ELF_RELOC_AARCH64 if machine == 183 else {})
+    if is64:
+        shoff, shentsize, shnum = rd("Q", 40), rd("H", 58), rd("H", 60)
+    else:
+        shoff, shentsize, shnum = rd("I", 32), rd("H", 46), rd("H", 48)
+    if not (shoff and shnum and shentsize):
+        return ({}, ["no section header table: cannot locate relocation sections"],
+                ["relocations"], [])
+    counts, total, seen = {}, 0, 0
+    for i in range(min(shnum, 256)):
+        o = shoff + i * shentsize
+        stype = rd("I", o + 4)
+        if stype not in (4, 9):                 # SHT_RELA / SHT_REL
+            continue
+        soff = rd("Q", o + 24) if is64 else rd("I", o + 16)
+        ssize = rd("Q", o + 32) if is64 else rd("I", o + 20)
+        entsize = (24 if stype == 4 else 16) if is64 else (12 if stype == 4 else 8)
+        if not entsize:
+            continue
+        seen += 1
+        for k in range(min(ssize // entsize, 200000)):
+            eo = soff + k * entsize
+            if eo + entsize > len(data):
+                break
+            info = rd("Q", eo + 8) if is64 else rd("I", eo + 4)
+            name = table.get(info & 0xFFFFFFFF, "type_%d" % (info & 0xFFFFFFFF))
+            counts[name] = counts.get(name, 0) + 1
+            total += 1
+    if not seen:
+        return ({"relocation_sections": 0, "relocation_count": 0, "relocation_types": {}},
+                ["no SHT_RELA/SHT_REL sections: statically resolved, or stripped"],
+                [], [])
+    obs = [{"kind": "elf.relocation_type", "value": {"type": k, "count": v}}
+           for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:12]]
+    return ({"relocation_sections": seen, "relocation_count": total,
+             "relocation_types": counts,
+             "relocation_machine": {62: "x86_64", 183: "aarch64"}.get(machine, str(machine))},
+            [], [], obs)
+
+
 def parse_elf(path, head):
-    obs, lim, miss = [], [], ["relocations"]
+    obs, lim, miss = [], [], []
     cls = head[4]
     is64 = cls == 2
     endian = "<" if head[5] == 1 else ">"
@@ -772,10 +880,15 @@ def parse_elf(path, head):
     obs += n_obs
     lim += n_lim
     miss += [m for m in n_miss if m not in miss]
+    rel_sum, rel_lim, rel_miss, rel_obs = elf_relocations(path, head)
+    obs += rel_obs
+    lim += rel_lim
+    miss += [m for m in rel_miss if m not in miss]
     base = {"class": "ELF64" if is64 else "ELF32", "type": e_type, "machine": e_machine,
             "entry": hex(entry), "sections_seen": len(secs)}
     base.update(d_sum or {})
     base.update(n_sum or {})
+    base.update(rel_sum or {})
     return base, lim, miss, obs
 
 

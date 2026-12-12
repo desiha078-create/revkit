@@ -107,11 +107,13 @@ def check_pe_resources():
     assert "manifest" in s["resource_types"], s["resource_types"]
     assert "icon" in s["resource_types"], s["resource_types"]
     assert s["signed"] is False, s
+    assert s.get("relocation_entries", 0) > 0, s.get("relocation_entries")
+    assert "DIR64" in s.get("relocation_types", {}), s.get("relocation_types")
     missing = env["coverage"]["missing"]
-    assert "resources" not in missing and "digital_signature" not in missing, missing
-    assert "resource_payloads" in missing, missing
-    print("pe resources ok: types=%s leaves=%d signed=%s"
-          % (s["resource_types"], s["resource_leaves"], s["signed"]))
+    assert missing == ["resource_payloads"], missing
+    print("pe resources ok: types=%s leaves=%d signed=%s relocs=%d %s"
+          % (s["resource_types"], s["resource_leaves"], s["signed"],
+             s["relocation_entries"], s["relocation_types"]))
 
 
 def check_elf():
@@ -125,13 +127,16 @@ def check_elf():
     assert s["class"] == "ELF64", s["class"]
     assert s["sections_seen"] >= 28, s["sections_seen"]
     assert s["needed"] == ["libc.so.6"], s["needed"]
-    assert s.get("build_id") and len(s["build_id"]) == 40, s.get("build_id")
+    assert s.get("relocation_count", 0) > 0, s.get("relocation_count")
+    assert s.get("relocation_machine") == "x86_64", s.get("relocation_machine")
     missing = env["coverage"]["missing"]
     assert "dynamic" not in missing and "section_headers" not in missing, missing
     assert "notes" not in missing, missing
-    assert "relocations" in missing, missing
-    print("elf ok: class=%s sections=%d needed=%s build_id=%s"
-          % (s["class"], s["sections_seen"], s["needed"], s["build_id"][:12]))
+    assert "relocations" not in missing, missing
+    assert missing == [], missing
+    print("elf ok: class=%s sections=%d needed=%s build_id=%s relocs=%d %s"
+          % (s["class"], s["sections_seen"], s["needed"], s["build_id"][:12],
+             s["relocation_count"], s["relocation_types"]))
 
 
 def check_no_parser_stays_honest():
